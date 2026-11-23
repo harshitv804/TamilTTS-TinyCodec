@@ -32,7 +32,7 @@ class LLGConfig:
     dim: int = 192
     n_heads: int = 6
     head_dim: int = 32
-    num_layers: int = 5
+    num_layers: int = 3
     ffn_dim: int = 512
 
     # --- convolution
@@ -51,7 +51,7 @@ class LLGConfig:
 
     # --- decoder
     # len(decoder_channels) == len(decoder_factors) + 1
-    decoder_channels: tuple[int, ...] = (256, 128, 96, 64, 32)
+    decoder_channels: tuple[int, ...] = (256, 128, 64, 32, 16)
     # product(decoder_factors) must equal audio.hop_length
     decoder_factors: tuple[int, ...] = (4, 4, 4, 4)
 

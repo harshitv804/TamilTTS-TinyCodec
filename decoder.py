@@ -13,15 +13,20 @@ __all__ = ["ResBlock", "DecoderStage", "LLGWaveformDecoder"]
 class ResBlock(nn.Module):
     def __init__(self, channels: int, dilation: int = 1):
         super().__init__()
-        self.conv1 = nn.Conv1d(channels, channels, 3, padding=dilation, dilation=dilation)
-        self.conv2 = nn.Conv1d(channels, channels, 3, padding=1)
+        # Gated convolutions: project to 2*channels, split into value & gate.
+        self.conv1 = nn.Conv1d(channels, 2 * channels, 3, padding=dilation, dilation=dilation)
+        self.conv2 = nn.Conv1d(channels, 2 * channels, 3, padding=1)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         residual = x
         x = F.silu(x)
-        x = self.conv1(x)
+        h = self.conv1(x)
+        a, b = h.chunk(2, dim=1)
+        x = a * torch.sigmoid(b)
         x = F.silu(x)
-        x = self.conv2(x)
+        h = self.conv2(x)
+        a, b = h.chunk(2, dim=1)
+        x = a * torch.sigmoid(b)
         return x + residual
 
 
