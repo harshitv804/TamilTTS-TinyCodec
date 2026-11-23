@@ -1,0 +1,9 @@
+--index-url https://download.pytorch.org/whl/cu134
+torch==2.15.0
+numpy==2.5.4
+
+# Optional (gracefully handled when missing):
+# soundfile
+# torchaudio
+# datasets
+# tensorboard
