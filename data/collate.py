@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 import torch
+from torch.nn.utils.rnn import pad_sequence
 
 __all__ = ["VocoderBatch", "VocoderCollator", "vocoder_collate"]
 
@@ -50,18 +51,17 @@ class VocoderCollator:
         lengths = torch.tensor([int(it["length"]) for it in items], dtype=torch.long)
         frames = int(lengths.max())
         n_mels = items[0]["mel"].size(0)
-        batch = len(items)
 
-        mel = items[0]["mel"].new_zeros((batch, n_mels, frames))
-        wav = items[0]["wav"].new_zeros((batch, 1, frames * self.hop_length))
+        # Dynamic padding via pad_sequence (time dimension is last for wav,
+        # so transpose mel to (T, n_mels) first).
+        mels = [it["mel"].transpose(0, 1).contiguous() for it in items]   # (T, n_mels)
+        wavs = [it["wav"].reshape(-1) for it in items]                    # (T*hop,)
 
-        for i, item in enumerate(items):
-            t = min(int(item["mel"].size(-1)), frames)
-            mel[i, :, :t] = item["mel"][:, :t]
+        mel_padded = pad_sequence(mels, batch_first=True, padding_value=0.0)  # (B, T_max, n_mels)
+        wav_padded = pad_sequence(wavs, batch_first=True, padding_value=0.0)  # (B, T_max*hop)
 
-            w = item["wav"].reshape(1, -1)
-            w = w[:, : wav.size(-1)]
-            wav[i, :, : w.size(-1)] = w
+        mel = mel_padded.transpose(1, 2).contiguous()   # (B, n_mels, T_max)
+        wav = wav_padded.unsqueeze(1)                   # (B, 1, T_max*hop)
 
         mel_mask = torch.arange(frames, dtype=torch.long)[None, :] < lengths[:, None]
         wav_lengths = lengths * self.hop_length

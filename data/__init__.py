@@ -1,6 +1,7 @@
 """Datasets and batch collation for vocoder training."""
 from .collate import VocoderBatch, VocoderCollator, vocoder_collate
 from .dataset import (
+    AudioTooLongError,
     AudioTooShortError,
     HFVocoderDataset,
     VocoderDataset,
@@ -12,6 +13,7 @@ from .dataset import (
 __all__ = [
     "VocoderDataset",
     "HFVocoderDataset",
+    "AudioTooLongError",
     "AudioTooShortError",
     "load_hf_dataset",
     "load_local_dataset",

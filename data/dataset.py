@@ -31,6 +31,7 @@ from ..mel import MelSpectrogram
 
 __all__ = [
     "AudioTooShortError",
+    "AudioTooLongError",
     "VocoderDataset",
     "HFVocoderDataset",
     "load_hf_dataset",
@@ -41,6 +42,10 @@ __all__ = [
 
 class AudioTooShortError(RuntimeError):
     """Raised when a file has fewer frames than ``min_frames``."""
+
+
+class AudioTooLongError(RuntimeError):
+    """Raised when a file is longer than the configured maximum duration."""
 
 
 # --------------------------------------------------------------------------- #
@@ -213,13 +218,17 @@ class _MelCropDataset(Dataset):
             try:
                 wav, path = self._load_waveform(i)
                 return self._prepare(wav, path)
-            except AudioTooShortError:
+            except (AudioTooShortError, AudioTooLongError):
                 continue
         raise RuntimeError(f"none of the {n} audio files yielded a usable segment")
 
     def _prepare(self, wav: torch.Tensor, path: str) -> dict:
         hop = self.audio_cfg.hop_length
         wav = wav.reshape(-1)
+
+        # Skip very long recordings (> 15 s) instead of cropping them.
+        if wav.numel() > 15 * self.audio_cfg.sample_rate:
+            raise AudioTooLongError(path)
 
         if self.max_frames is not None:
             wav = wav[..., : self.max_frames * hop + hop]
