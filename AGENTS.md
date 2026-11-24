@@ -45,8 +45,8 @@ This file gives coding agents the context needed to work in this repository.
 | `mel.py` | `MelSpectrogram`, `mel_filterbank`, `hz_to_mel`/`mel_to_hz` (Slaney-mel, librosa-compatible). |
 | `losses.py` | `MultiResolutionSTFTLoss`, `GeneratorLoss`, `DEFAULT_RESOLUTIONS`. |
 | `audio.py` | Audio I/O, resampling, mel-stats load/compute, `scan_audio_files`. |
-| `utils.py` | `set_seed`, `ModelEma`, `Logger`, `AverageMeter`, `autocast_dtype`, `count_parameters`. |
-| `trainer.py` | `Trainer`, `train_from_config`. |
+| `utils.py` | `set_seed`, `autocast_dtype`, `count_parameters`. |
+| `train.py` | Training entrypoint (`main`, `train_from_config`). |
 | `data/dataset.py` | `VocoderDataset`, `HFVocoderDataset`, loaders, `waveform_from_row`. |
 | `data/collate.py` | `VocoderBatch`, `VocoderCollator`, `vocoder_collate`. |
 | `components/` | Encoder building blocks (attention, conv, ffn, embeddings, rope, blocks). |

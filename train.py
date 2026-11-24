@@ -13,7 +13,6 @@ import os
 import random
 import sys
 import time
-from collections import defaultdict
 from pathlib import Path
 
 # Make the package importable when this file is run as a script from the
@@ -32,15 +31,11 @@ from vocoder.data import (
     HFVocoderDataset,
     VocoderCollator,
     VocoderDataset,
-    load_hf_dataset,
     load_local_dataset,
 )
 from vocoder.losses import GeneratorLoss
 from vocoder.model import LLGGenerator
 from vocoder.utils import (
-    AverageMeter,
-    Logger,
-    ModelEma,
     autocast_dtype,
     count_parameters,
     seed_worker,
@@ -62,17 +57,7 @@ def build_datasets(cfg, mel_mean, mel_std):
             source_cache["local"] = load_local_dataset(data.dataset_dir)
         return source_cache["local"]
 
-    def hf_split(split):
-        if split not in source_cache:
-            source_cache[split] = load_hf_dataset(
-                data.hf_dataset,
-                data.hf_config,
-                split=split,
-                cache_dir=data.hf_cache_dir,
-            )
-        return source_cache[split]
-
-    def wrap_hf(dataset, train):
+    def wrap_local(dataset, train):
         return HFVocoderDataset(
             dataset=dataset,
             audio_cfg=cfg.audio,
@@ -112,20 +97,7 @@ def build_datasets(cfg, mel_mean, mel_std):
                     ds = base.train_test_split(
                         test_size=data.dataset_val_fraction, seed=cfg.train.seed
                     )["test"]
-            return wrap_hf(ds, train)
-
-        if data.hf_dataset:
-            if train:
-                ds = hf_split(data.hf_train_split)
-            else:
-                if data.hf_val_split:
-                    ds = hf_split(data.hf_val_split)
-                else:
-                    train_ds = hf_split(data.hf_train_split)
-                    ds = train_ds.train_test_split(
-                        test_size=data.hf_val_fraction, seed=cfg.train.seed
-                    )["test"]
-            return wrap_hf(ds, train)
+            return wrap_local(ds, train)
 
         root = data.train_dir if train else data.val_dir
         if not root:
@@ -179,9 +151,10 @@ def build_loader(cfg, dataset, train, device, mel_mean, mel_std):
 # --------------------------------------------------------------------------- #
 # LR schedule
 # --------------------------------------------------------------------------- #
-def lr_lambda_factory(cfg):
+def lr_lambda_factory(cfg, max_steps=None):
     warmup = cfg.train.warmup_steps
-    max_steps = cfg.train.max_steps
+    if max_steps is None:
+        max_steps = cfg.train.max_steps
     min_ratio = cfg.train.min_lr_ratio
 
     def fn(step):
@@ -197,7 +170,7 @@ def lr_lambda_factory(cfg):
 # --------------------------------------------------------------------------- #
 # Checkpointing
 # --------------------------------------------------------------------------- #
-def save_checkpoint(path, model, optimizer, scheduler, ema, step, mel_mean, mel_std, cfg):
+def save_checkpoint(path, model, optimizer, scheduler, step, mel_mean, mel_std, cfg):
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
     torch.save(
@@ -206,7 +179,6 @@ def save_checkpoint(path, model, optimizer, scheduler, ema, step, mel_mean, mel_
             "model": model.state_dict(),
             "optimizer": optimizer.state_dict(),
             "scheduler": scheduler.state_dict(),
-            "ema": ema.state_dict(),
             "mel_stats": {"mean": mel_mean, "std": mel_std},
             "config": cfg.to_dict(),
         },
@@ -215,14 +187,11 @@ def save_checkpoint(path, model, optimizer, scheduler, ema, step, mel_mean, mel_
     os.replace(tmp, path)
 
 
-def load_checkpoint(path, model, optimizer, scheduler, ema, device):
+def load_checkpoint(path, model, optimizer, scheduler, device):
     state = torch.load(path, map_location="cpu", weights_only=False)
     model.load_state_dict(state["model"])
     optimizer.load_state_dict(state["optimizer"])
     scheduler.load_state_dict(state["scheduler"])
-    if "ema" in state:
-        ema.load_state_dict(state["ema"])
-        ema.to(device)
     step = int(state.get("step", 0))
     mel_stats = state.get("mel_stats", {})
     return step, mel_stats
@@ -264,6 +233,11 @@ def main(cfg: Config | None = None) -> None:
         else None
     )
 
+    if getattr(cfg.train, "epochs", 0) and cfg.train.epochs > 0:
+        max_steps = int(cfg.train.epochs) * len(train_loader)
+    else:
+        max_steps = cfg.train.max_steps
+
     model = LLGGenerator(cfg.model).to(device)
     total, trainable = count_parameters(model)
     print(f"[model] {total / 1e6:.2f}M params ({trainable / 1e6:.2f}M trainable)")
@@ -277,7 +251,7 @@ def main(cfg: Config | None = None) -> None:
         weight_decay=cfg.train.weight_decay,
     )
 
-    scheduler = LambdaLR(optimizer, lr_lambda=lr_lambda_factory(cfg))
+    scheduler = LambdaLR(optimizer, lr_lambda=lr_lambda_factory(cfg, max_steps))
 
     amp_dtype = autocast_dtype(cfg.train.amp_dtype)
     if amp_dtype == torch.float16 and device.type != "cuda":
@@ -285,8 +259,6 @@ def main(cfg: Config | None = None) -> None:
         amp_dtype = torch.bfloat16
 
     # bf16 mixed precision only; no GradScaler required.
-    ema = ModelEma(model, decay=cfg.train.ema_decay)
-
     criterion = GeneratorLoss(
         cfg.audio,
         mel_mean=mel_mean,
@@ -314,9 +286,6 @@ def main(cfg: Config | None = None) -> None:
         model.load_state_dict(state["model"])
         optimizer.load_state_dict(state["optimizer"])
         scheduler.load_state_dict(state["scheduler"])
-        if "ema" in state:
-            ema.load_state_dict(state["ema"])
-            ema.to(device)
         step = int(state.get("step", 0))
         if "mel_stats" in state:
             mel_mean = state["mel_stats"].get("mean", mel_mean)
@@ -339,7 +308,6 @@ def main(cfg: Config | None = None) -> None:
                 "model": model.state_dict(),
                 "optimizer": optimizer.state_dict(),
                 "scheduler": scheduler.state_dict(),
-                "ema": ema.state_dict(),
                 "mel_stats": {"mean": mel_mean, "std": mel_std},
                 "config": cfg.to_dict(),
             },
@@ -354,13 +322,11 @@ def main(cfg: Config | None = None) -> None:
         while len(files) > keep:
             files.pop(0).unlink(missing_ok=True)
 
-    max_steps = cfg.train.max_steps
     accum = cfg.train.grad_accum
 
     model.train()
-    meters: dict = defaultdict(AverageMeter)
-    grad_meter = AverageMeter()
     micro = 0
+    last_train_loss = 0.0
 
     print(
         f"starting training at step {step}/{max_steps} "
@@ -395,9 +361,6 @@ def main(cfg: Config | None = None) -> None:
                 scaled.backward()
                 micro += 1
 
-                for key, value in parts.items():
-                    meters[key].update(value)
-
                 if micro % accum != 0:
                     continue
 
@@ -413,9 +376,8 @@ def main(cfg: Config | None = None) -> None:
                 optimizer.step()
                 optimizer.zero_grad(set_to_none=True)
                 scheduler.step()
-                ema.update(model)
 
-                grad_meter.update(float(grad_norm))
+                last_train_loss = float(loss.detach().cpu())
                 step += 1
 
                 if step % cfg.train.log_every == 0:
@@ -425,33 +387,26 @@ def main(cfg: Config | None = None) -> None:
                     step_time = elapsed / steps
                     last_log_time = now
                     last_log_step = step
-                    metrics = {f"train/{k}": m.avg for k, m in meters.items()}
-                    metrics["train/grad_norm"] = grad_meter.avg
-                    metrics["train/lr"] = optimizer.param_groups[0]["lr"]
+                    train_loss = float(loss.detach().cpu())
+                    grad_norm_val = float(grad_norm)
+                    metrics = {"train/loss": train_loss, "train/grad_norm": grad_norm_val, "train/lr": optimizer.param_groups[0]["lr"]}
                     metrics["meta/sec_per_step"] = step_time
                     metrics["meta/step"] = step
                     epoch = step // max(1, len(train_loader)) + 1
-                    csv_logger.log(
-                        epoch,
-                        step,
-                        {"lm_loss": meters["loss"].avg, "lr": optimizer.param_groups[0]["lr"]},
-                        val_lm_loss=None,
-                    )
                     summary = " ".join(
                         f"{k.split('/')[-1]}={v:.4f}"
                         for k, v in metrics.items()
                         if k.startswith("train/")
                     )
                     print(f"step {step}: {summary} ({step_time * 1000:.0f} ms/step)")
-                    for m in meters.values():
-                        m.reset()
-                    grad_meter.reset()
 
                 if step % cfg.train.eval_every == 0 and val_loader is not None:
                     model.eval()
-                    vmeters = defaultdict(AverageMeter)
                     sample = None
-                    with ema.average_parameters(model):
+                    val_loss = 0.0
+                    val_count = 0
+                    model.eval()
+                    with torch.no_grad():
                         for vb in val_loader:
                             vb = vb.to(device, non_blocking=True)
                             with autocast():
@@ -463,23 +418,21 @@ def main(cfg: Config | None = None) -> None:
                                     vb.mel_mask,
                                     vb.wav_lengths,
                                 )
-                            for key, value in vparts.items():
-                                vmeters[key].update(value, vb.mel.size(0))
+                            bs = vb.mel.size(0)
+                            val_loss += float(vparts["loss"]) * bs
+                            val_count += bs
                             if sample is None:
                                 sample = (vb, vpred)
                     model.train()
-                    vmetrics = {f"val/{k}": m.avg for k, m in vmeters.items()}
-                    val_loss = vmeters["loss"].avg
+                    val_loss = val_loss / max(val_count, 1)
                     epoch = step // max(1, len(train_loader)) + 1
                     csv_logger.log(
                         epoch,
                         step,
-                        {"lm_loss": meters["loss"].avg if meters else val_loss, "lr": optimizer.param_groups[0]["lr"]},
+                        {"lm_loss": last_train_loss, "lr": optimizer.param_groups[0]["lr"]},
                         val_lm_loss=val_loss,
                     )
-                    print(
-                        "val " + " ".join(f"{k.split('/')[-1]}={v:.4f}" for k, v in vmetrics.items())
-                    )
+                    print(f"val loss={val_loss:.4f}")
                     if sample is not None:
                         batch, pred = sample
                         sr = cfg.audio.sample_rate
@@ -489,7 +442,6 @@ def main(cfg: Config | None = None) -> None:
                         target_wav = batch.wav[index, 0, :n].detach().float().cpu()
                         save_audio(out_dir / "samples" / f"step_{step:07d}_pred.wav", pred_wav, sr)
                         save_audio(out_dir / "samples" / f"step_{step:07d}_target.wav", target_wav, sr)
-                        logger.audio("val/pred", pred_wav, sr, step)
 
                 if step % cfg.train.save_every == 0:
                     save(f"step_{step:07d}.pt")

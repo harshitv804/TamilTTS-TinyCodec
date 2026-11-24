@@ -8,6 +8,7 @@ command line with ``key=value`` pairs, e.g.::
 
 Nested keys use dots (``audio.hop_length``).
 """
+
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
@@ -55,7 +56,7 @@ class LLGConfig:
     # product(decoder_factors) must equal audio.hop_length
     decoder_factors: tuple[int, ...] = (4, 4, 4, 4)
 
-    sample_rate: int = 22050
+    sample_rate: int = 24000
 
     def __post_init__(self) -> None:
         self.decoder_channels = tuple(int(c) for c in self.decoder_channels)
@@ -64,7 +65,9 @@ class LLGConfig:
         assert self.dim > 0
         assert self.n_heads > 0
         assert self.head_dim > 0
-        assert self.dim == self.n_heads * self.head_dim, "dim must equal n_heads * head_dim"
+        assert self.dim == self.n_heads * self.head_dim, (
+            "dim must equal n_heads * head_dim"
+        )
         assert self.head_dim % 2 == 0, "head_dim must be even for RoPE"
 
         assert self.ffn_dim > 0
@@ -72,7 +75,9 @@ class LLGConfig:
         assert self.mel_channels > 0
 
         assert self.conv_kernel > 0
-        assert self.conv_kernel % 2 == 1, "conv_kernel must be odd to preserve sequence length"
+        assert self.conv_kernel % 2 == 1, (
+            "conv_kernel must be odd to preserve sequence length"
+        )
 
         assert self.norm_eps > 0
         assert 0.0 <= self.dropout < 1.0
@@ -107,8 +112,8 @@ class AudioConfig:
 
     center: bool = True
     power: float = 2.0
-    mel_scale: str = "slaney"   # "slaney" | "htk"
-    mel_norm: str = "slaney"    # "slaney" | "none"
+    mel_scale: str = "slaney"  # "slaney" | "htk"
+    mel_norm: str = "slaney"  # "slaney" | "none"
 
     log_eps: float = 1e-5
 
@@ -127,7 +132,9 @@ class AudioConfig:
         assert self.win_length > 0 and self.win_length <= self.n_fft
         assert self.hop_length > 0
         assert self.n_mels > 0
-        assert self.n_mels <= self.n_fft // 2 + 1, "n_mels cannot exceed the number of FFT bins"
+        assert self.n_mels <= self.n_fft // 2 + 1, (
+            "n_mels cannot exceed the number of FFT bins"
+        )
         assert self.f_min >= 0.0
         if self.f_max is not None:
             assert self.f_max > self.f_min
@@ -215,6 +222,9 @@ class TrainConfig:
     grad_clip: float = 1.0
     grad_accum: int = 1
     max_steps: int = 400_000
+    # Number of epochs to train for. When > 0 this overrides max_steps
+    # (max_steps = epochs * steps_per_epoch). 0 keeps the step-based limit.
+    epochs: int = 0
     warmup_steps: int = 4_000
     min_lr_ratio: float = 0.05
 
@@ -223,7 +233,7 @@ class TrainConfig:
     lambda_mel: float = 1.0
 
     # --- precision / performance
-    amp_dtype: str = "bf16"      # "off" | "fp16" | "bf16"
+    amp_dtype: str = "bf16"  # "off" | "fp16" | "bf16"
     compile: bool = False
 
     # --- data loading
@@ -251,6 +261,7 @@ class TrainConfig:
         assert self.grad_clip >= 0
         assert self.grad_accum >= 1
         assert self.max_steps > 0
+        assert self.epochs >= 0
         assert 0 <= self.warmup_steps < self.max_steps
         assert 0.0 <= self.min_lr_ratio <= 1.0
         assert self.lambda_stft >= 0 and self.lambda_mel >= 0
