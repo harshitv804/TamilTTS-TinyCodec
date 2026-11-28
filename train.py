@@ -1,158 +1,49 @@
-"""Training entrypoint for the LLG neural vocoder.
+"""Training entrypoint for the LLG neural vocoder."""
 
-Run from the package directory, e.g.::
-
-    python train.py
-    python train.py model.dim=256 train.batch_size=8 data.train_dir=data/train
-"""
 from __future__ import annotations
 
+import importlib
 import json
 import math
 import os
-import random
 import sys
-import time
 from pathlib import Path
 
 # Make the package importable when this file is run as a script from the
 # package directory (flat-package layout: parent dir must be on sys.path).
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+_ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(_ROOT.parent))
+if _ROOT.name != "vocoder":
+    # The checkout directory is not literally named "vocoder" (e.g. the repo
+    # was cloned as "IndicVocoder"). Expose the local package under that name
+    # so the absolute ``vocoder.*`` imports below resolve to this checkout.
+    sys.modules["vocoder"] = importlib.import_module(_ROOT.name)
 
 import torch
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import LambdaLR
-from torch.utils.data import DataLoader
-
-from vocoder.audio import load_mel_stats, save_audio
+from vocoder.audio import load_mel_stats
+from vocoder.config import Config
 from vocoder.csv_logger import CSVLogger
-from vocoder.config import Config, apply_overrides
-from vocoder.data import (
-    HFVocoderDataset,
-    VocoderCollator,
-    VocoderDataset,
-    load_local_dataset,
+from vocoder.data import build_datasets, build_loader
+from vocoder.discriminator import CombinedDiscriminator
+from vocoder.losses import (
+    FeatureMatchingLoss,
+    HingeDiscriminatorAdversarialLoss,
+    HingeGeneratorAdversarialLoss,
+    ReconstructionLoss,
 )
-from vocoder.losses import GeneratorLoss
 from vocoder.model import LLGGenerator
-from vocoder.utils import (
-    autocast_dtype,
-    count_parameters,
-    seed_worker,
-    set_seed,
-)
+from vocoder.utils import count_parameters, set_seed
 
-__all__ = ["main", "train_from_config"]
-
-
-# --------------------------------------------------------------------------- #
-# Setup helpers
-# --------------------------------------------------------------------------- #
-def build_datasets(cfg, mel_mean, mel_std):
-    data = cfg.data
-    source_cache: dict = {}
-
-    def local_source():
-        if "local" not in source_cache:
-            source_cache["local"] = load_local_dataset(data.dataset_dir)
-        return source_cache["local"]
-
-    def wrap_local(dataset, train):
-        return HFVocoderDataset(
-            dataset=dataset,
-            audio_cfg=cfg.audio,
-            audio_column=data.hf_audio_column,
-            path_column=data.hf_path_column,
-            segment_frames=data.segment_frames if train else None,
-            random_crop=train,
-            min_frames=data.min_frames,
-            max_frames=None if train else data.val_max_frames,
-            mel_mean=mel_mean,
-            mel_std=mel_std,
-        )
-
-    def build(train):
-        if data.dataset_dir:
-            raw = local_source()
-            is_dict = hasattr(raw, "keys")
-            if is_dict:
-                split = data.dataset_train_split if train else data.dataset_val_split
-                if split and split in raw:
-                    ds = raw[split]
-                elif train:
-                    raise KeyError(
-                        f"split {data.dataset_train_split!r} not found in "
-                        f"{data.dataset_dir!r}; available splits: {list(raw.keys())}"
-                    )
-                else:
-                    base = raw[data.dataset_train_split]
-                    ds = base.train_test_split(
-                        test_size=data.dataset_val_fraction, seed=cfg.train.seed
-                    )["test"]
-            else:
-                if train:
-                    ds = raw
-                else:
-                    base = raw
-                    ds = base.train_test_split(
-                        test_size=data.dataset_val_fraction, seed=cfg.train.seed
-                    )["test"]
-            return wrap_local(ds, train)
-
-        root = data.train_dir if train else data.val_dir
-        if not root:
-            return None
-        return VocoderDataset(
-            root=root,
-            audio_cfg=cfg.audio,
-            segment_frames=data.segment_frames if train else None,
-            random_crop=train,
-            min_frames=data.min_frames,
-            max_frames=None if train else data.val_max_frames,
-            mel_mean=mel_mean,
-            mel_std=mel_std,
-            extensions=data.extensions,
-        )
-
-    train_dataset = build(True)
-    val_dataset = build(False)
-    return train_dataset, val_dataset
-
-
-def build_loader(cfg, dataset, train, device, mel_mean, mel_std):
-    if len(dataset) == 0:
-        raise RuntimeError(f"{'training' if train else 'validation'} dataset is empty")
-    if train and len(dataset) < cfg.train.batch_size:
-        raise RuntimeError(
-            f"training set has {len(dataset)} files but batch_size is "
-            f"{cfg.train.batch_size}; lower batch_size or add data"
-        )
-
-    generator = torch.Generator()
-    generator.manual_seed(cfg.train.seed + (0 if train else 1))
-
-    kwargs = dict(
-        batch_size=cfg.train.batch_size,
-        shuffle=train,
-        drop_last=train,
-        num_workers=cfg.train.num_workers,
-        collate_fn=VocoderCollator(cfg.audio.hop_length),
-        pin_memory=device.type == "cuda",
-        worker_init_fn=seed_worker,
-        generator=generator,
-    )
-    if cfg.train.num_workers > 0:
-        kwargs["persistent_workers"] = True
-        kwargs["prefetch_factor"] = 2
-
-    return DataLoader(dataset, **kwargs)
+__all__ = ["main"]
 
 
 # --------------------------------------------------------------------------- #
 # LR schedule
 # --------------------------------------------------------------------------- #
-def lr_lambda_factory(cfg, max_steps=None):
-    warmup = cfg.train.warmup_steps
+def lr_lambda_factory(cfg, max_steps=None, warmup_steps=None):
+    warmup = cfg.train.warmup_steps if warmup_steps is None else int(warmup_steps)
     if max_steps is None:
         max_steps = cfg.train.max_steps
     min_ratio = cfg.train.min_lr_ratio
@@ -167,34 +58,20 @@ def lr_lambda_factory(cfg, max_steps=None):
     return fn
 
 
-# --------------------------------------------------------------------------- #
-# Checkpointing
-# --------------------------------------------------------------------------- #
-def save_checkpoint(path, model, optimizer, scheduler, step, mel_mean, mel_std, cfg):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    torch.save(
-        {
-            "step": step,
-            "model": model.state_dict(),
-            "optimizer": optimizer.state_dict(),
-            "scheduler": scheduler.state_dict(),
-            "mel_stats": {"mean": mel_mean, "std": mel_std},
-            "config": cfg.to_dict(),
-        },
-        tmp,
+def discriminator_window(
+    real: torch.Tensor,
+    fake: torch.Tensor,
+    lengths: torch.Tensor,
+    window_samples: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Crop the same random window out of ``real`` and ``fake``."""
+    available = int(lengths.min().item())
+    window = min(int(window_samples), available)
+    start = int(torch.randint(0, available - window + 1, (1,)).item())
+    return (
+        real[..., start : start + window],
+        fake[..., start : start + window],
     )
-    os.replace(tmp, path)
-
-
-def load_checkpoint(path, model, optimizer, scheduler, device):
-    state = torch.load(path, map_location="cpu", weights_only=False)
-    model.load_state_dict(state["model"])
-    optimizer.load_state_dict(state["optimizer"])
-    scheduler.load_state_dict(state["scheduler"])
-    step = int(state.get("step", 0))
-    mel_stats = state.get("mel_stats", {})
-    return step, mel_stats
 
 
 # --------------------------------------------------------------------------- #
@@ -203,8 +80,6 @@ def load_checkpoint(path, model, optimizer, scheduler, device):
 def main(cfg: Config | None = None) -> None:
     if cfg is None:
         cfg = Config()
-    if len(sys.argv) > 1:
-        apply_overrides(cfg, sys.argv[1:])
     cfg.validate()
 
     print(f"[config] {cfg}")
@@ -215,63 +90,109 @@ def main(cfg: Config | None = None) -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"[device] {device}")
 
-    if device.type == "cuda":
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
-        torch.backends.cudnn.benchmark = True
-
-    mel_mean, mel_std = load_mel_stats(cfg.data.stats_path, cfg.audio.mel_mean, cfg.audio.mel_std)
+    mel_mean, mel_std = load_mel_stats(
+        cfg.data.stats_path, cfg.audio.mel_mean, cfg.audio.mel_std
+    )
+    print(f"[mel] mean {mel_mean:.4f}, std {mel_std:.4f}")
 
     train_dataset, val_dataset = build_datasets(cfg, mel_mean, mel_std)
     if train_dataset is None:
         raise RuntimeError("no training dataset configured")
 
-    train_loader = build_loader(cfg, train_dataset, True, device, mel_mean, mel_std)
+    train_loader = build_loader(cfg, train_dataset, True, device)
     val_loader = (
-        build_loader(cfg, val_dataset, False, device, mel_mean, mel_std)
+        build_loader(cfg, val_dataset, False, device)
         if val_dataset is not None
         else None
     )
 
-    if getattr(cfg.train, "epochs", 0) and cfg.train.epochs > 0:
-        max_steps = int(cfg.train.epochs) * len(train_loader)
+    steps_per_epoch = len(train_loader)
+    if cfg.train.epochs > 0:
+        max_steps = int(cfg.train.epochs) * steps_per_epoch
+        length_src = f"train.epochs={int(cfg.train.epochs)}"
+    elif cfg.train.max_steps > 0:
+        max_steps = int(cfg.train.max_steps)
+        length_src = f"train.max_steps={int(cfg.train.max_steps)}"
     else:
-        max_steps = cfg.train.max_steps
+        # 0 means "one pass over the training set".
+        max_steps = steps_per_epoch
+        length_src = "one epoch (train.max_steps=0)"
 
-    model = LLGGenerator(cfg.model).to(device)
-    total, trainable = count_parameters(model)
-    print(f"[model] {total / 1e6:.2f}M params ({trainable / 1e6:.2f}M trainable)")
+    warmup_steps = int(cfg.train.warmup_steps)
+    if warmup_steps >= max_steps:
+        warmup_steps = max(1, max_steps // 10)
+        print(
+            f"[schedule] WARNING: warmup_steps {int(cfg.train.warmup_steps)} >= "
+            f"max_steps {max_steps}; clamped to {warmup_steps}"
+        )
 
-    train_model = torch.compile(model) if cfg.train.compile else model
+    print(
+        f"[schedule] {max_steps} steps from {length_src}"
+        f" = {max_steps / max(1, steps_per_epoch):.2f} epochs"
+        f" ({len(train_dataset)} files, {steps_per_epoch} batches/epoch, "
+        f"batch {cfg.train.batch_size}, warmup {warmup_steps}, "
+        f"save every {cfg.train.save_every or cfg.train.eval_every}, "
+        f"eval every {cfg.train.eval_every})"
+    )
 
-    optimizer = AdamW(
-        model.parameters(),
+    # Full model is initialized in fp32; autocast handles bf16 compute.
+    generator = LLGGenerator(cfg.model).to(device)
+    generator_total, generator_trainable = count_parameters(generator)
+    print(
+        f"[generator] {generator_total / 1e6:.2f}M params "
+        f"({generator_trainable / 1e6:.2f}M trainable), "
+        "deterministic decoder (no noise input)"
+    )
+
+    discriminator = CombinedDiscriminator(
+        periods=cfg.model.discriminator_periods,
+        stft_resolutions=cfg.model.discriminator_stft_resolutions,
+    ).to(device)
+    discriminator_total, discriminator_trainable = count_parameters(discriminator)
+    print(
+        f"[discriminator] {discriminator_total / 1e6:.2f}M params "
+        f"({discriminator_trainable / 1e6:.2f}M trainable): "
+        f"periods {cfg.model.discriminator_periods} + "
+        f"complex STFT {cfg.model.discriminator_stft_resolutions}, "
+        f"window {cfg.train.discriminator_window_frames} frames"
+    )
+
+    train_generator = torch.compile(generator) if cfg.train.compile else generator
+
+    generator_optimizer = AdamW(
+        generator.parameters(),
         lr=cfg.train.lr,
         betas=cfg.train.betas,
         weight_decay=cfg.train.weight_decay,
     )
+    discriminator_optimizer = AdamW(
+        discriminator.parameters(),
+        lr=cfg.train.discriminator_learning_rate,
+        betas=cfg.train.betas,
+        weight_decay=cfg.train.weight_decay,
+    )
+    generator_scheduler = LambdaLR(
+        generator_optimizer, lr_lambda=lr_lambda_factory(cfg, max_steps, warmup_steps)
+    )
+    discriminator_scheduler = LambdaLR(
+        discriminator_optimizer,
+        lr_lambda=lr_lambda_factory(cfg, max_steps, warmup_steps),
+    )
 
-    scheduler = LambdaLR(optimizer, lr_lambda=lr_lambda_factory(cfg, max_steps))
-
-    amp_dtype = autocast_dtype(cfg.train.amp_dtype)
-    if amp_dtype == torch.float16 and device.type != "cuda":
-        print("fp16 autocast is CUDA-only; falling back to bf16")
-        amp_dtype = torch.bfloat16
-
-    # bf16 mixed precision only; no GradScaler required.
-    criterion = GeneratorLoss(
+    reconstruction_criterion = ReconstructionLoss(
         cfg.audio,
         mel_mean=mel_mean,
         mel_std=mel_std,
-        lambda_stft=cfg.train.lambda_stft,
-        lambda_mel=cfg.train.lambda_mel,
+        stft_weight=cfg.train.stft_loss_weight,
+        mel_weight=cfg.train.mel_loss_weight,
     ).to(device)
+    generator_adversarial_criterion = HingeGeneratorAdversarialLoss()
+    discriminator_adversarial_criterion = HingeDiscriminatorAdversarialLoss()
+    feature_matching_criterion = FeatureMatchingLoss()
 
     out_dir = Path(cfg.train.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "samples").mkdir(exist_ok=True)
     csv_logger = CSVLogger(out_dir / "logs", run_id=None)
-    print(f"LLGGenerator: {total / 1e6:.2f}M params")
 
     (out_dir / "config.json").write_text(json.dumps(cfg.to_dict(), indent=2))
 
@@ -283,21 +204,23 @@ def main(cfg: Config | None = None) -> None:
         if not Path(path).exists():
             raise FileNotFoundError(f"checkpoint not found: {path}")
         state = torch.load(path, map_location="cpu", weights_only=False)
-        model.load_state_dict(state["model"])
-        optimizer.load_state_dict(state["optimizer"])
-        scheduler.load_state_dict(state["scheduler"])
+        try:
+            generator.load_state_dict(state["generator"])
+        except RuntimeError as exc:
+            raise RuntimeError(
+                f"checkpoint {path} is incompatible with this model definition; "
+                "make sure it was produced by the same config."
+            ) from exc
+        discriminator.load_state_dict(state["discriminator"])
+        generator_optimizer.load_state_dict(state["generator_optimizer"])
+        discriminator_optimizer.load_state_dict(state["discriminator_optimizer"])
+        generator_scheduler.load_state_dict(state["generator_scheduler"])
+        discriminator_scheduler.load_state_dict(state["discriminator_scheduler"])
         step = int(state.get("step", 0))
         if "mel_stats" in state:
             mel_mean = state["mel_stats"].get("mean", mel_mean)
             mel_std = state["mel_stats"].get("std", mel_std)
         print(f"resumed from {path} at step {step}")
-
-    def autocast():
-        return torch.autocast(
-            device_type=device.type,
-            dtype=amp_dtype,
-            enabled=amp_dtype is not None,
-        )
 
     def save(name):
         path = out_dir / name
@@ -305,147 +228,176 @@ def main(cfg: Config | None = None) -> None:
         torch.save(
             {
                 "step": step,
-                "model": model.state_dict(),
-                "optimizer": optimizer.state_dict(),
-                "scheduler": scheduler.state_dict(),
+                "generator": generator.state_dict(),
+                "discriminator": discriminator.state_dict(),
+                "generator_optimizer": generator_optimizer.state_dict(),
+                "discriminator_optimizer": discriminator_optimizer.state_dict(),
+                "generator_scheduler": generator_scheduler.state_dict(),
+                "discriminator_scheduler": discriminator_scheduler.state_dict(),
                 "mel_stats": {"mean": mel_mean, "std": mel_std},
-                "config": cfg.to_dict(),
             },
             tmp,
         )
         os.replace(tmp, path)
         return path
 
-    def rotate_checkpoints():
-        keep = cfg.train.keep_last
-        files = sorted(out_dir.glob("step_*.pt"), key=lambda p: p.stat().st_mtime)
-        while len(files) > keep:
-            files.pop(0).unlink(missing_ok=True)
-
-    accum = cfg.train.grad_accum
-
-    model.train()
-    micro = 0
-    last_train_loss = 0.0
+    generator.train()
+    discriminator.train()
+    train_loss = 0.0
+    minutes_seen = 0.0
+    hop_length = int(cfg.audio.hop_length)
+    window_samples = int(cfg.train.discriminator_window_frames) * hop_length
 
     print(
         f"starting training at step {step}/{max_steps} "
         f"({len(train_loader.dataset)} files, {len(train_loader)} batches/epoch)"
     )
 
-    last_log_time = time.time()
-    last_log_step = step
-
     try:
         while step < max_steps:
             for batch in train_loader:
                 batch = batch.to(device, non_blocking=True)
 
-                with autocast():
-                    pred = train_model(batch.mel, batch.mel_mask)
-                    loss, parts = criterion(
-                        pred,
-                        batch.wav,
-                        batch.mel,
-                        batch.mel_mask,
-                        batch.wav_lengths,
+                with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
+                    pred = train_generator(batch.mel, batch.mel_mask)
+                # Crop a slice (a view, so the generator graph stays intact) and
+                # only detach where the discriminator update needs it.
+                real_segment, fake_segment = discriminator_window(
+                    batch.wav, pred, batch.wav_lengths, window_samples
+                )
+
+                # ---------------------------------------------------------- #
+                # 1. discriminator update
+                # ---------------------------------------------------------- #
+                # Both halves must stay differentiable: the hinge term on real
+                # audio only teaches the discriminator to score real audio
+                # higher if it is backpropagated, otherwise it is a constant and
+                # the discriminator is only ever pushed to score fakes low. Both
+                # halves also run under the same autocast, so the margin
+                # compares outputs from one numerical regime.
+                with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
+                    real_scores, _ = discriminator(real_segment)
+                    fake_scores_detached, _ = discriminator(fake_segment.detach())
+                    discriminator_loss, discriminator_parts = (
+                        discriminator_adversarial_criterion(
+                            real_scores, fake_scores_detached
+                        )
                     )
 
-                scaled = loss / accum
-                if not torch.isfinite(scaled):
-                    print(f"non-finite loss at step {step}; skipping batch")
-                    optimizer.zero_grad(set_to_none=True)
-                    micro = 0
-                    continue
-
-                scaled.backward()
-                micro += 1
-
-                if micro % accum != 0:
-                    continue
-
-                # optimizer step
-                if cfg.train.grad_clip > 0:
-                    grad_norm = torch.nn.utils.clip_grad_norm_(
-                        model.parameters(), cfg.train.grad_clip
+                discriminator_optimizer.zero_grad(set_to_none=True)
+                discriminator_loss.backward()
+                if cfg.train.discriminator_grad_clip > 0:
+                    torch.nn.utils.clip_grad_norm_(
+                        discriminator.parameters(), cfg.train.discriminator_grad_clip
                     )
-                else:
-                    grad_norm = torch.nn.utils.clip_grad_norm_(
-                        model.parameters(), float("inf")
-                    )
-                optimizer.step()
-                optimizer.zero_grad(set_to_none=True)
-                scheduler.step()
+                discriminator_optimizer.step()
+                discriminator_optimizer.zero_grad(set_to_none=True)
 
-                last_train_loss = float(loss.detach().cpu())
+                # ---------------------------------------------------------- #
+                # 2. generator update (gradients flow through the discriminator)
+                # ---------------------------------------------------------- #
+                # Real features are recomputed from the discriminator that was
+                # just updated, so feature matching compares two views of the
+                # same weights instead of chasing a target one step old.
+                with torch.no_grad(), torch.autocast(
+                    device_type=device.type, dtype=torch.bfloat16
+                ):
+                    _, real_features = discriminator(real_segment)
+
+                with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
+                    reconstruction_loss, parts = reconstruction_criterion(
+                        pred, batch.wav, batch.mel, batch.mel_mask
+                    )
+                    fake_scores, fake_features = discriminator(fake_segment)
+                    adversarial_loss = generator_adversarial_criterion(fake_scores)
+                    feature_matching_loss = feature_matching_criterion(
+                        real_features, fake_features
+                    )
+                    generator_loss = (
+                        reconstruction_loss
+                        + cfg.train.adversarial_loss_weight * adversarial_loss
+                        + cfg.train.feature_matching_loss_weight
+                        * feature_matching_loss
+                    )
+
+                generator_optimizer.zero_grad(set_to_none=True)
+                generator_loss.backward()
+                torch.nn.utils.clip_grad_norm_(
+                    generator.parameters(), cfg.train.grad_clip
+                )
+                generator_optimizer.step()
+                generator_optimizer.zero_grad(set_to_none=True)
+                generator_scheduler.step()
+                discriminator_scheduler.step()
+
+                train_loss = float(generator_loss.detach().cpu())
+                minutes_seen += float(batch.wav_lengths.sum()) / (
+                    cfg.audio.sample_rate * 60.0
+                )
                 step += 1
 
                 if step % cfg.train.log_every == 0:
-                    now = time.time()
-                    elapsed = max(now - last_log_time, 1e-6)
-                    steps = max(step - last_log_step, 1)
-                    step_time = elapsed / steps
-                    last_log_time = now
-                    last_log_step = step
-                    train_loss = float(loss.detach().cpu())
-                    grad_norm_val = float(grad_norm)
-                    metrics = {"train/loss": train_loss, "train/grad_norm": grad_norm_val, "train/lr": optimizer.param_groups[0]["lr"]}
-                    metrics["meta/sec_per_step"] = step_time
-                    metrics["meta/step"] = step
                     epoch = step // max(1, len(train_loader)) + 1
-                    summary = " ".join(
-                        f"{k.split('/')[-1]}={v:.4f}"
-                        for k, v in metrics.items()
-                        if k.startswith("train/")
+                    print(
+                        f"[train] epoch: {epoch} | step: {step} | "
+                        f"minutes: {minutes_seen:.2f} | "
+                        f"generator: {train_loss:.4f} | "
+                        f"reconstruction: {parts['loss']:.4f} | "
+                        f"adversarial: {float(adversarial_loss):.4f} | "
+                        f"feature_matching: {float(feature_matching_loss):.4f} | "
+                        f"discriminator: {float(discriminator_loss):.4f}"
+                        f" (real {discriminator_parts['real']:.4f} / "
+                        f"fake {discriminator_parts['fake']:.4f}) | "
+                        f"lr: {generator_optimizer.param_groups[0]['lr']:.3e} | "
+                        f"discriminator_lr: "
+                        f"{discriminator_optimizer.param_groups[0]['lr']:.3e}"
                     )
-                    print(f"step {step}: {summary} ({step_time * 1000:.0f} ms/step)")
 
-                if step % cfg.train.eval_every == 0 and val_loader is not None:
-                    model.eval()
-                    sample = None
-                    val_loss = 0.0
-                    val_count = 0
-                    model.eval()
-                    with torch.no_grad():
-                        for vb in val_loader:
-                            vb = vb.to(device, non_blocking=True)
-                            with autocast():
-                                vpred = model(vb.mel, vb.mel_mask)
-                                _, vparts = criterion(
-                                    vpred,
-                                    vb.wav,
-                                    vb.mel,
-                                    vb.mel_mask,
-                                    vb.wav_lengths,
-                                )
-                            bs = vb.mel.size(0)
-                            val_loss += float(vparts["loss"]) * bs
-                            val_count += bs
-                            if sample is None:
-                                sample = (vb, vpred)
-                    model.train()
-                    val_loss = val_loss / max(val_count, 1)
-                    epoch = step // max(1, len(train_loader)) + 1
-                    csv_logger.log(
-                        epoch,
-                        step,
-                        {"lm_loss": last_train_loss, "lr": optimizer.param_groups[0]["lr"]},
-                        val_lm_loss=val_loss,
-                    )
-                    print(f"val loss={val_loss:.4f}")
-                    if sample is not None:
-                        batch, pred = sample
-                        sr = cfg.audio.sample_rate
-                        index = 0
-                        n = int(batch.wav_lengths[index].item())
-                        pred_wav = pred[index, 0, :n].detach().float().cpu()
-                        target_wav = batch.wav[index, 0, :n].detach().float().cpu()
-                        save_audio(out_dir / "samples" / f"step_{step:07d}_pred.wav", pred_wav, sr)
-                        save_audio(out_dir / "samples" / f"step_{step:07d}_target.wav", target_wav, sr)
+                if step % cfg.train.eval_every == 0:
+                    if val_loader is not None:
+                        generator.eval()
+                        val_loss = 0.0
+                        val_count = 0
+                        with torch.no_grad():
+                            for vb in val_loader:
+                                vb = vb.to(device, non_blocking=True)
+                                with torch.autocast(
+                                    device_type=device.type, dtype=torch.bfloat16
+                                ):
+                                    vpred = generator(vb.mel, vb.mel_mask)
+                                    _, vparts = reconstruction_criterion(
+                                        vpred,
+                                        vb.wav,
+                                        vb.mel,
+                                        vb.mel_mask,
+                                    )
+                                bs = vb.mel.size(0)
+                                val_loss += float(vparts["loss"]) * bs
+                                val_count += bs
+                        generator.train()
 
-                if step % cfg.train.save_every == 0:
+                        val_loss = val_loss / max(val_count, 1)
+                        epoch = step // max(1, len(train_loader)) + 1
+                        csv_logger.log(
+                            epoch,
+                            step,
+                            generator_loss=train_loss,
+                            reconstruction_loss=parts["loss"],
+                            adversarial_loss=float(adversarial_loss),
+                            feature_matching_loss=float(feature_matching_loss),
+                            discriminator_loss=float(discriminator_loss),
+                            val_reconstruction_loss=val_loss,
+                            generator_learning_rate=generator_optimizer.param_groups[0]["lr"],
+                            discriminator_learning_rate=discriminator_optimizer.param_groups[0]["lr"],
+                        )
+                        print(
+                            f"[val] step: {step} | "
+                            f"val_reconstruction_loss: {val_loss:.4f}"
+                        )
+
+                save_interval = cfg.train.save_every or cfg.train.eval_every
+                if step % save_interval == 0:
                     save(f"step_{step:07d}.pt")
-                    rotate_checkpoints()
 
                 if step >= max_steps:
                     break
@@ -461,11 +413,6 @@ def main(cfg: Config | None = None) -> None:
         csv_logger.close()
 
     print("training done")
-
-
-def train_from_config(cfg, device):
-    # compatibility shim
-    main(cfg)
 
 
 if __name__ == "__main__":

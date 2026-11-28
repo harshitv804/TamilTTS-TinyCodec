@@ -1,4 +1,5 @@
 """Collate function producing padded, masked vocoder batches."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -6,19 +7,12 @@ from dataclasses import dataclass, field
 import torch
 from torch.nn.utils.rnn import pad_sequence
 
-__all__ = ["VocoderBatch", "VocoderCollator", "vocoder_collate"]
+__all__ = ["VocoderBatch", "VocoderCollator"]
 
 
 @dataclass
 class VocoderBatch:
-    """Padded batch.
-
-    mel:        (B, n_mels, T)  standardized log-mel
-    wav:        (B, 1, T * hop) target waveform
-    mel_mask:   (B, T)  bool, True for real frames
-    wav_lengths:(B,)    valid samples per item
-    paths:      list of source files (useful for logging)
-    """
+    """Padded batch: mel, wav, mel_mask, wav_lengths and source paths."""
 
     mel: torch.Tensor
     wav: torch.Tensor
@@ -50,7 +44,6 @@ class VocoderCollator:
 
         lengths = torch.tensor([int(it["length"]) for it in items], dtype=torch.long)
         frames = int(lengths.max())
-        n_mels = items[0]["mel"].size(0)
 
         # Dynamic padding via pad_sequence (time dimension is last for wav,
         # so transpose mel to (T, n_mels) first).
@@ -73,8 +66,3 @@ class VocoderCollator:
             wav_lengths=wav_lengths,
             paths=[it["path"] for it in items],
         )
-
-
-def vocoder_collate(items: list[dict], hop_length: int = 256) -> VocoderBatch:
-    """Functional form, handy for ``functools.partial``."""
-    return VocoderCollator(hop_length)(items)

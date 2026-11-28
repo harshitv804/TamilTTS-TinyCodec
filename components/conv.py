@@ -1,4 +1,5 @@
 """Depthwise temporal convolution used inside encoder blocks."""
+
 from __future__ import annotations
 
 import torch

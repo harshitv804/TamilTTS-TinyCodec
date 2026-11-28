@@ -1,4 +1,5 @@
 """Gated multi-head self-attention with RoPE and padding masks."""
+
 from __future__ import annotations
 
 import torch

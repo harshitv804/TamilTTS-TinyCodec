@@ -1,4 +1,5 @@
 """Utilities: seeding, logging."""
+
 from __future__ import annotations
 
 import random
@@ -10,7 +11,6 @@ __all__ = [
     "set_seed",
     "seed_worker",
     "count_parameters",
-    "autocast_dtype",
 ]
 
 
@@ -34,16 +34,5 @@ def count_parameters(model: torch.nn.Module) -> tuple[int, int]:
     total = sum(p.numel() for p in model.parameters())
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
     return total, trainable
-
-
-def autocast_dtype(name: str) -> torch.dtype | None:
-    name = name.lower()
-    if name == "off":
-        return None
-    if name == "fp16":
-        return torch.float16
-    if name == "bf16":
-        return torch.bfloat16
-    raise ValueError(f"unknown amp_dtype {name!r}")
 
 

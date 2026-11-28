@@ -1,21 +1,45 @@
-"""HiFi-GAN style waveform decoder with a mel stem and latent fusion."""
+"""HiFi-GAN style waveform decoder with a mel stem and latent conditioning."""
+
 from __future__ import annotations
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.nn.utils import parametrize
+from torch.nn.utils.parametrizations import weight_norm
 
 from .components import MelInputEmbedding
 
 __all__ = ["ResBlock", "DecoderStage", "LLGWaveformDecoder"]
 
 
+def _weight_norm_convs(module: nn.Module) -> None:
+    """Apply HiFi-GAN style weight normalization to every conv in ``module``."""
+    convs = [
+        m
+        for m in module.modules()
+        if isinstance(m, (nn.Conv1d, nn.ConvTranspose1d))
+        and not parametrize.is_parametrized(m)
+    ]
+    for conv in convs:
+        weight_norm(conv)
+
+
 class ResBlock(nn.Module):
-    def __init__(self, channels: int, dilation: int = 1):
+    def __init__(self, channels: int, dilation: int = 1, kernel_size: int = 3):
         super().__init__()
+        if kernel_size % 2 == 0:
+            raise ValueError("resblock kernel_size must be odd to preserve length")
         # Gated convolutions: project to 2*channels, split into value & gate.
-        self.conv1 = nn.Conv1d(channels, 2 * channels, 3, padding=dilation, dilation=dilation)
-        self.conv2 = nn.Conv1d(channels, 2 * channels, 3, padding=1)
+        # Padding is chosen so both convolutions leave the length unchanged:
+        # dilated receptive field is dilation * (k - 1) + 1, so pad half of it.
+        self.conv1 = nn.Conv1d(
+            channels, 2 * channels, kernel_size,
+            padding=dilation * (kernel_size - 1) // 2, dilation=dilation,
+        )
+        self.conv2 = nn.Conv1d(
+            channels, 2 * channels, kernel_size, padding=(kernel_size - 1) // 2,
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         residual = x
@@ -33,24 +57,41 @@ class ResBlock(nn.Module):
 class DecoderStage(nn.Module):
     """Transposed-conv upsampling followed by multi-dilation residual blocks."""
 
-    def __init__(self, in_channels: int, out_channels: int, upsample_factor: int = 4):
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        upsample_factor: int = 4,
+        upsample_kernel: int | None = None,
+        resblock_kernels: tuple[int, ...] = (3, 3, 3),
+    ):
         super().__init__()
         if upsample_factor < 2 or upsample_factor % 2 != 0:
             raise ValueError("upsample_factor must be even and >= 2")
+        if upsample_kernel is None:
+            upsample_kernel = upsample_factor * 2
+
+        # ConvTranspose1d output length is
+        #   (L - 1) * f - 2 * padding + k
+        # so padding = (k - f) // 2 gives exactly L * f when (k - f) is even.
+        padding = (upsample_kernel - upsample_factor) // 2
+        if upsample_kernel < upsample_factor or 2 * padding != upsample_kernel - upsample_factor:
+            raise ValueError(
+                "upsample_kernel must be >= upsample_factor and differ by an even number"
+            )
 
         self.upsample = nn.ConvTranspose1d(
             in_channels=in_channels,
             out_channels=out_channels,
-            kernel_size=upsample_factor * 2,
+            kernel_size=upsample_kernel,
             stride=upsample_factor,
-            padding=upsample_factor // 2,
+            padding=padding,
         )
 
         self.res_blocks = nn.ModuleList(
             [
-                ResBlock(out_channels, dilation=1),
-                ResBlock(out_channels, dilation=3),
-                ResBlock(out_channels, dilation=5),
+                ResBlock(out_channels, dilation=1 + 2 * i, kernel_size=k)
+                for i, k in enumerate(resblock_kernels)
             ]
         )
 
@@ -63,14 +104,7 @@ class DecoderStage(nn.Module):
 
 
 class LLGWaveformDecoder(nn.Module):
-    """(B, n_mels, T) mel + (B, T, dim) latent -> (B, 1, T * hop_length).
-
-    Both inputs are required: the encoder latent is the decoder's conditioning
-    signal and is always produced by :class:`LLGGenerator`. The mel skip and
-    the latent are combined as ``SiLU(RMSNorm(mel_feat + latent_proj(latent)))``
-    so the decoder can mix the two streams non-additively before the
-    transposed-conv upsampling stack.
-    """
+    """(B, n_mels, T) mel + (B, T, dim) latent -> (B, 1, T * hop_length)."""
 
     def __init__(self, cfg):
         super().__init__()
@@ -81,35 +115,41 @@ class LLGWaveformDecoder(nn.Module):
         # mel stem (same block as the encoder input)
         self.mel_stem = MelInputEmbedding(cfg)
 
-        # latent branch: norm -> projection, added residually to the mel skip
-        self.latent_branch = nn.Sequential(
-            nn.RMSNorm(cfg.dim, eps=cfg.norm_eps),
-            nn.Linear(cfg.dim, cfg.dim),
-        )
+        # latent branch: a single projection into the mel-stem space. The
+        # encoder output is already normalized by ``final_norm``, so a second
+        # RMSNorm here would only re-normalize an already unit-RMS vector.
+        self.latent_proj = nn.Linear(cfg.dim, cfg.dim)
 
-        # nonlinear fusion of the mel skip and the latent before the bridge.
-        # The norm keeps both branches at a comparable scale; the activation
-        # lets the decoder combine them non-additively.
-        self.fuse = nn.Sequential(
-            nn.RMSNorm(cfg.dim, eps=cfg.norm_eps),
-            nn.SiLU(),
-        )
+        # Normalize and activate *after* the two streams are added, where their
+        # scales diverge. Keeps the mix at unit RMS for the upsampling stack.
+        self.pre_norm = nn.RMSNorm(cfg.dim, eps=cfg.norm_eps)
 
         channels = cfg.decoder_channels
+        self.upsample_factors = tuple(int(f) for f in cfg.decoder_factors)
+        self.upsample_kernels = tuple(int(k) for k in cfg.upsample_kernel_sizes)
+        self.resblock_kernels = tuple(int(k) for k in cfg.resblock_kernel_sizes)
         self.input_proj = nn.Conv1d(cfg.dim, channels[0], kernel_size=7, padding=3)
 
         self.stages = nn.ModuleList(
             [
-                DecoderStage(channels[i], channels[i + 1], cfg.decoder_factors[i])
-                for i in range(len(cfg.decoder_factors))
+                DecoderStage(
+                    channels[i], channels[i + 1], self.upsample_factors[i],
+                    self.upsample_kernels[i], self.resblock_kernels,
+                )
+                for i in range(len(self.upsample_factors))
             ]
         )
 
+        # Linear output: no Tanh. Squashing the waveform compresses peaks and
+        # softens exactly the transients the adversarial loss is trying to
+        # sharpen; HiFi-GAN's final layer is a plain conv too.
         self.waveform_head = nn.Sequential(
             nn.SiLU(),
             nn.Conv1d(channels[-1], 1, kernel_size=7, padding=3),
-            nn.Tanh(),
         )
+
+        if cfg.weight_norm:
+            _weight_norm_convs(self)
 
     def forward(
         self,
@@ -128,12 +168,11 @@ class LLGWaveformDecoder(nn.Module):
                 f"latent={tuple(latent.shape)} and mel={tuple(mel.shape)}"
             )
 
-        x = self.mel_stem(mel, token_mask)
-        x = x + self.latent_branch(latent)
+        x = self.mel_stem(mel, token_mask) + self.latent_proj(latent)
 
-        # Nonlinear fusion: normalize the mixed stream, then activate. Padded
-        # positions can pick up the projection bias here, so re-mask afterwards.
-        x = self.fuse(x)
+        # Normalize + activate the merged stream. Padded positions can pick up
+        # the projection bias here, so re-mask afterwards.
+        x = F.silu(self.pre_norm(x))
         if token_mask is not None:
             x = x * token_mask.unsqueeze(-1).to(x.dtype)
 

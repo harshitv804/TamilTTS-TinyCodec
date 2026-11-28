@@ -28,16 +28,22 @@ ENV/
 
 # Training outputs
 runs/
+out/
 *.pt
 *.pth
 *.ckpt
 
 # Data / artifacts
 data/mel_stats.json
+dataset/
+indic_audio_mixed_val/
 *.wav
 *.flac
 *.ogg
 *.mp3
+
+# Local scripts
+plot_compare.py
 
 # Logs
 *.log
@@ -51,3 +57,4 @@ Thumbs.db
 
 # Jupyter
 .ipynb_checkpoints/
+test.ipynb

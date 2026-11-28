@@ -1,4 +1,5 @@
 """Transformer encoder block: attention -> short conv -> FFN."""
+
 from __future__ import annotations
 
 import torch

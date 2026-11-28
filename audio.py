@@ -1,8 +1,5 @@
-"""Audio I/O helpers with a dependency-free WAV fallback.
+"""Audio I/O helpers with a dependency-free WAV fallback."""
 
-Backends are tried in order: soundfile -> torchaudio -> stdlib ``wave``. That
-means plain 16/24/32-bit PCM WAV files work without extra packages installed.
-"""
 from __future__ import annotations
 
 import json
@@ -62,7 +59,32 @@ def _read_wav_stdlib(path: str | Path | BytesIO) -> tuple[np.ndarray, int]:
     return data.astype(np.float32), int(sr)
 
 
+def _read_with_ffmpeg(path: str | Path) -> tuple[np.ndarray, int]:
+    """Decode audio through the ``ffmpeg`` CLI (catch-all format fallback)."""
+    import shutil
+    import subprocess
+    import tempfile
+
+    exe = shutil.which("ffmpeg")
+    if not exe:
+        raise FileNotFoundError("ffmpeg executable not found on PATH")
+
+    with tempfile.TemporaryDirectory() as td:
+        out = Path(td) / "decoded.wav"
+        cmd = [
+            exe, "-y", "-v", "error", "-i", str(path), "-vn",
+            "-c:a", "pcm_s16le", str(out),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0 or not out.exists():
+            raise RuntimeError(
+                f"ffmpeg could not decode {path}: {proc.stderr.strip() or 'unknown error'}"
+            )
+        return _read_wav_stdlib(out)
+
+
 def _read_audio(path: str | Path) -> tuple[np.ndarray, int]:
+    # 1. libsndfile via soundfile (fast path, limited to its supported formats).
     try:
         import soundfile as sf  # type: ignore
 
@@ -72,7 +94,11 @@ def _read_audio(path: str | Path) -> tuple[np.ndarray, int]:
         return data.astype(np.float32), int(sr)
     except ImportError:
         pass
+    except Exception:
+        # soundfile is installed but cannot decode this format (e.g. M4A).
+        pass
 
+    # 2. torchaudio.
     try:
         import torchaudio  # type: ignore
 
@@ -80,8 +106,24 @@ def _read_audio(path: str | Path) -> tuple[np.ndarray, int]:
         return wav.mean(dim=0).numpy().astype(np.float32), int(sr)
     except ImportError:
         pass
+    except Exception:
+        pass
 
-    return _read_wav_stdlib(path)
+    # 3. ffmpeg (covers AAC/M4A/MP4 and anything else it supports).
+    try:
+        return _read_with_ffmpeg(path)
+    except Exception:
+        pass
+
+    # 4. stdlib wave (uncompressed PCM WAV only).
+    try:
+        return _read_wav_stdlib(path)
+    except Exception as exc:
+        raise ValueError(
+            f"Could not decode audio file {path!r} with soundfile, torchaudio, "
+            "ffmpeg, or the stdlib WAV reader. Install ffmpeg or convert the "
+            f"file to WAV/FLAC first. Last error: {exc}"
+        ) from exc
 
 
 def _sinc_resample(x: torch.Tensor, orig_sr: int, new_sr: int, taps: int = 16) -> torch.Tensor:
@@ -248,7 +290,7 @@ def load_mel_stats(
     if not path.exists():
         warnings.warn(
             f"mel stats file {path} not found; using fallback mean={fallback_mean} "
-            f"std={fallback_std}. Run compute_stats.py for better normalization.",
+            f"std={fallback_std}. Run compute_mel_stats for better normalization.",
             stacklevel=2,
         )
         return float(fallback_mean), float(fallback_std)

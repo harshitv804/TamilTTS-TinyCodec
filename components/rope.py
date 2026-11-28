@@ -1,4 +1,5 @@
 """Rotary positional embeddings (GPT-NeoX / rotate-half convention)."""
+
 from __future__ import annotations
 
 import torch

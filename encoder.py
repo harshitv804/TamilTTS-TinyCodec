@@ -1,4 +1,5 @@
 """Bidirectional transformer encoder over log-mel frames."""
+
 from __future__ import annotations
 
 import torch

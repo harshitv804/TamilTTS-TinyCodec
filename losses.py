@@ -1,4 +1,5 @@
-"""Training objectives: multi-resolution STFT + log-mel reconstruction."""
+"""Training objectives: reconstruction, adversarial and feature matching."""
+
 from __future__ import annotations
 
 import torch
@@ -10,7 +11,10 @@ from .mel import MelSpectrogram
 
 __all__ = [
     "MultiResolutionSTFTLoss",
-    "GeneratorLoss",
+    "ReconstructionLoss",
+    "FeatureMatchingLoss",
+    "HingeGeneratorAdversarialLoss",
+    "HingeDiscriminatorAdversarialLoss",
     "DEFAULT_RESOLUTIONS",
 ]
 
@@ -38,13 +42,7 @@ def _frames_from_mask(
     n_fft: int,
     center: bool,
 ) -> torch.Tensor:
-    """Map a sample-level mask to an STFT-frame-level float mask.
-
-    A frame is kept only when its whole analysis window lies inside the valid
-    region, so that values in the padded tail can never leak into the loss.
-    ``mask`` is expected to be a contiguous prefix (which is what the collator
-    produces).
-    """
+    """Map a sample-level mask to an STFT-frame-level float mask."""
     lengths = mask.sum(dim=1)
     idx = torch.arange(n_frames, device=mask.device) * hop_length
     if center:
@@ -163,7 +161,7 @@ class MultiResolutionSTFTLoss(nn.Module):
             return sc_total / n, lm_total / n, (sc_total + lm_total) / n
 
 
-class GeneratorLoss(nn.Module):
+class ReconstructionLoss(nn.Module):
     """Weighted sum of multi-resolution STFT and log-mel L1 losses."""
 
     def __init__(
@@ -171,16 +169,17 @@ class GeneratorLoss(nn.Module):
         audio_cfg: AudioConfig,
         mel_mean: float | None = None,
         mel_std: float | None = None,
-        lambda_stft: float = 1.0,
-        lambda_mel: float = 1.0,
+        stft_weight: float = 1.0,
+        mel_weight: float = 1.0,
         resolutions: tuple[tuple[int, int, int], ...] = DEFAULT_RESOLUTIONS,
     ):
         super().__init__()
+        self.hop_length = int(audio_cfg.hop_length)
         self.stft_loss = MultiResolutionSTFTLoss(resolutions=resolutions)
         # Same front end (and therefore same normalization) as the dataset.
         self.mel_fn = MelSpectrogram(audio_cfg, mean=mel_mean, std=mel_std)
-        self.lambda_stft = float(lambda_stft)
-        self.lambda_mel = float(lambda_mel)
+        self.stft_weight = float(stft_weight)
+        self.mel_weight = float(mel_weight)
 
     def forward(
         self,
@@ -188,15 +187,21 @@ class GeneratorLoss(nn.Module):
         target_wav: torch.Tensor,
         target_mel: torch.Tensor,
         mel_mask: torch.Tensor | None = None,
-        wav_lengths: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         pred = _as_waveform(pred_wav)
         target = _as_waveform(target_wav)
 
         wav_mask = None
-        if wav_lengths is not None:
-            n = target.size(-1)
-            wav_mask = torch.arange(n, device=target.device)[None, :] < wav_lengths[:, None]
+        if mel_mask is not None:
+            # Frame mask -> sample mask. For the contiguous prefix produced by
+            # the collator this is identical to ``arange(n) < lengths * hop``,
+            # but it keeps ``mel_mask`` the single source of truth and avoids
+            # carrying a (B, T * hop) tensor through the batch.
+            n = pred.size(-1)
+            wav_mask = mel_mask.to(pred.device).repeat_interleave(self.hop_length, dim=-1)
+            wav_mask = wav_mask[..., :n]
+            if wav_mask.size(-1) < n:
+                wav_mask = F.pad(wav_mask, (0, n - wav_mask.size(-1)))
             # Padded samples must not influence either branch of the loss.
             pred = pred * wav_mask.to(pred.dtype)
             target = target * wav_mask.to(target.dtype)
@@ -217,7 +222,7 @@ class GeneratorLoss(nn.Module):
         else:
             mel_l1 = diff.mean()
 
-        total = self.lambda_stft * stft_total + self.lambda_mel * mel_l1
+        total = self.stft_weight * stft_total + self.mel_weight * mel_l1
 
         parts = {
             "loss": float(total.detach()),
@@ -227,3 +232,86 @@ class GeneratorLoss(nn.Module):
             "mel": float(mel_l1.detach()),
         }
         return total, parts
+
+
+class FeatureMatchingLoss(nn.Module):
+    """L1 distance between real and generated discriminator feature maps."""
+
+    def forward(
+        self,
+        real_features: list[list[torch.Tensor]],
+        fake_features: list[list[torch.Tensor]],
+    ) -> torch.Tensor:
+        if len(real_features) != len(fake_features):
+            raise ValueError(
+                "real_features and fake_features must come from the same "
+                f"discriminators; got {len(real_features)} and "
+                f"{len(fake_features)}"
+            )
+
+        total: torch.Tensor | None = None
+        layers = 0
+        for real_maps, fake_maps in zip(real_features, fake_features):
+            if len(real_maps) != len(fake_maps):
+                raise ValueError(
+                    "real and fake feature maps differ in layer count: "
+                    f"{len(real_maps)} and {len(fake_maps)}"
+                )
+            for real_map, fake_map in zip(real_maps, fake_maps):
+                distance = (real_map.detach().float() - fake_map.float()).abs().mean()
+                total = distance if total is None else total + distance
+                layers += 1
+
+        if total is None:
+            raise ValueError("no feature maps to match")
+        return total / layers
+
+
+class HingeGeneratorAdversarialLoss(nn.Module):
+    """Hinge generator objective: ``-mean(D(fake))`` over all sub-discriminators."""
+
+    def forward(
+        self, fake_scores: list[torch.Tensor]
+    ) -> torch.Tensor:
+        total: torch.Tensor | None = None
+        for score in fake_scores:
+            term = -score.float().mean()
+            total = term if total is None else total + term
+        if total is None:
+            raise ValueError("no discriminator scores")
+        return total / len(fake_scores)
+
+
+class HingeDiscriminatorAdversarialLoss(nn.Module):
+    """Hinge discriminator objective over every sub-discriminator score."""
+
+    def forward(
+        self,
+        real_scores: list[torch.Tensor],
+        fake_scores: list[torch.Tensor],
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        if len(real_scores) != len(fake_scores):
+            raise ValueError(
+                "real_scores and fake_scores must have the same length; got "
+                f"{len(real_scores)} and {len(fake_scores)}"
+            )
+        if not real_scores:
+            raise ValueError("no discriminator scores")
+
+        real_loss: torch.Tensor | None = None
+        fake_loss: torch.Tensor | None = None
+        for real, fake in zip(real_scores, fake_scores):
+            real_term = F.relu(1.0 - real.float()).mean()
+            fake_term = F.relu(1.0 + fake.float()).mean()
+            real_loss = real_term if real_loss is None else real_loss + real_term
+            fake_loss = fake_term if fake_loss is None else fake_loss + fake_term
+
+        n = len(real_scores)
+        real_loss = real_loss / n
+        fake_loss = fake_loss / n
+        total = real_loss + fake_loss
+        return total, {
+            "real": float(real_loss.detach()),
+            "fake": float(fake_loss.detach()),
+        }
+

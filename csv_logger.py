@@ -1,27 +1,29 @@
 """CSV logging for the training loop."""
+
 from __future__ import annotations
 
 import csv
-import math
 import time
 from pathlib import Path
 
-
-def perplexity(loss: float) -> float:
-    """exp(loss); guards the OverflowError math.exp raises above ~88."""
-    return math.exp(loss) if loss < 88.0 else float("inf")
+__all__ = ["CSVLogger"]
 
 
 class CSVLogger:
+    """Appends one row per evaluation to ``<log_dir>/run_<id>.csv``."""
+
     COLUMNS = [
         "run_id",
         "epoch",
         "step",
-        "train_lm_loss",
-        "train_ppl",
-        "val_lm_loss",
-        "val_ppl",
-        "lr",
+        "generator_loss",
+        "reconstruction_loss",
+        "adversarial_loss",
+        "feature_matching_loss",
+        "discriminator_loss",
+        "val_reconstruction_loss",
+        "generator_learning_rate",
+        "discriminator_learning_rate",
     ]
 
     def __init__(
@@ -45,23 +47,16 @@ class CSVLogger:
 
         print(f"[csv] Logging to {self.path}")
 
-    def log(
-        self,
-        epoch: int,
-        step: int,
-        logs: dict[str, float],
-        val_lm_loss: float | None = None,
-    ) -> None:
-        row = {
-            "run_id": self.run_id,
-            "epoch": epoch,
-            "step": step,
-            "train_lm_loss": logs["lm_loss"],
-            "train_ppl": perplexity(logs["lm_loss"]),
-            "val_lm_loss": (val_lm_loss if val_lm_loss is not None else ""),
-            "val_ppl": (perplexity(val_lm_loss) if val_lm_loss is not None else ""),
-            "lr": logs["lr"],
-        }
+    def log(self, epoch: int, step: int, **values: float) -> None:
+        unknown = set(values) - set(self.COLUMNS)
+        if unknown:
+            raise ValueError(f"unknown log columns: {sorted(unknown)}")
+
+        row = {column: "" for column in self.COLUMNS}
+        row["run_id"] = self.run_id
+        row["epoch"] = epoch
+        row["step"] = step
+        row.update({key: float(value) for key, value in values.items()})
         self.writer.writerow(row)
         self.file.flush()
 

@@ -1,4 +1,5 @@
 """Full LLG vocoder: mel -> transformer encoder -> waveform decoder."""
+
 from __future__ import annotations
 
 import torch

@@ -1,4 +1,5 @@
 """Mel-spectrogram input embedding (shared by the encoder and decoder)."""
+
 from __future__ import annotations
 
 import torch

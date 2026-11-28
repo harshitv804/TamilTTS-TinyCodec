@@ -1,8 +1,5 @@
-"""Log-mel extraction implemented with torch.stft.
+"""Log-mel extraction implemented with torch.stft."""
 
-The filterbank follows librosa's Slaney-mel conventions so that mels computed
-here match mels computed by librosa with ``htk=False`` and ``norm="slaney"``.
-"""
 from __future__ import annotations
 
 import numpy as np
@@ -88,11 +85,7 @@ def mel_filterbank(
 
 
 class MelSpectrogram(nn.Module):
-    """Differentiable log-mel front end.
-
-    Accepts (N,), (B, N) or (B, 1, N) waveforms and returns log-mels with the
-    same leading shape: (n_mels, T) or (B, n_mels, T).
-    """
+    """Differentiable log-mel front end for (N,), (B, N) or (B, 1, N) waveforms."""
 
     def __init__(
         self,

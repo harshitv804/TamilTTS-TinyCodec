@@ -1,12 +1,5 @@
-"""On-the-fly mel datasets for waveform reconstruction.
+"""On-the-fly mel datasets for waveform reconstruction."""
 
-Two sources are supported:
-
-* :class:`VocoderDataset` scans a directory for audio files.
-* :class:`HFVocoderDataset` reads a HuggingFace ``datasets.Dataset`` row by row
-  (the ``audio`` column or a ``wav_path`` column), which is handy for corpora
-  such as ``ai4bharat/Rasa`` that are distributed as parquet shards.
-"""
 from __future__ import annotations
 
 import random
@@ -34,7 +27,6 @@ __all__ = [
     "AudioTooLongError",
     "VocoderDataset",
     "HFVocoderDataset",
-    "load_hf_dataset",
     "load_local_dataset",
     "waveform_from_row",
 ]
@@ -51,42 +43,29 @@ class AudioTooLongError(RuntimeError):
 # --------------------------------------------------------------------------- #
 # HuggingFace helpers
 # --------------------------------------------------------------------------- #
-def load_hf_dataset(
-    name: str,
-    config: str | None = None,
-    split: str | None = None,
-    cache_dir: str | None = None,
-    streaming: bool = False,
-):
-    """Thin wrapper around ``datasets.load_dataset`` with a helpful error."""
-    try:
-        from datasets import load_dataset  # type: ignore
-    except ImportError as exc:  # pragma: no cover - depends on environment
-        raise ImportError(
-            "the 'datasets' package is required to read a HuggingFace dataset; "
-            "install it with `pip install datasets`"
-        ) from exc
-
-    return load_dataset(
-        name,
-        config,
-        split=split,
-        cache_dir=cache_dir,
-        streaming=streaming,
-    )
-
-
 def load_local_dataset(path: str | Path):
     """Load a dataset previously written with ``Dataset.save_to_disk``."""
     try:
-        from datasets import load_from_disk  # type: ignore
+        from datasets import Audio, DatasetDict, load_from_disk  # type: ignore
     except ImportError as exc:  # pragma: no cover - depends on environment
         raise ImportError(
             "the 'datasets' package is required to read a saved dataset; "
             "install it with `pip install datasets`"
         ) from exc
 
-    return load_from_disk(str(path))
+    dataset = load_from_disk(str(path))
+
+    def without_decoding(split):
+        for column, feature in split.features.items():
+            if isinstance(feature, Audio):
+                split = split.cast_column(column, Audio(decode=False))
+        return split
+
+    if isinstance(dataset, DatasetDict):
+        return DatasetDict(
+            {name: without_decoding(split) for name, split in dataset.items()}
+        )
+    return without_decoding(dataset)
 
 
 def waveform_from_row(
@@ -95,12 +74,7 @@ def waveform_from_row(
     path_column: str = "wav_path",
     sample_rate: int | None = None,
 ) -> tuple[torch.Tensor, str]:
-    """Extract a mono waveform from one HF dataset row.
-
-    ``audio_column`` may hold a decoded ``datasets.Audio`` dict (``array`` +
-    ``sampling_rate``), an undecoded dict (``bytes`` + ``path``), a path string,
-    or ``None``. Falls back to ``path_column`` when the audio column is empty.
-    """
+    """Extract a mono waveform from one HF dataset row."""
     path = str(row.get(path_column) or "")
     cell = row.get(audio_column) if audio_column in row else None
 
@@ -171,13 +145,7 @@ def _array_to_waveform(array: Any) -> torch.Tensor:
 # Shared crop / mel pipeline
 # --------------------------------------------------------------------------- #
 class _MelCropDataset(Dataset):
-    """Alignment contract shared by all sources.
-
-    Every item satisfies ``wav.numel() == mel.size(-1) * hop_length``. Mel
-    frames are computed from the crop with ``center=True`` (one extra frame)
-    and trimmed, so the decoder's ``T * 256`` output lines up sample-for-sample
-    with the target waveform.
-    """
+    """Alignment contract: ``wav.numel() == mel.size(-1) * hop_length``."""
 
     def __init__(
         self,
@@ -315,12 +283,7 @@ class VocoderDataset(_MelCropDataset):
 # HuggingFace source
 # --------------------------------------------------------------------------- #
 class HFVocoderDataset(_MelCropDataset):
-    """Reads waveforms from a HuggingFace ``Dataset`` (e.g. ``ai4bharat/Rasa``).
-
-    The audio is resampled to ``audio_cfg.sample_rate`` on the fly, so 48 kHz
-    corpora work without an offline conversion step. For faster epochs, cache
-    pre-resampled WAVs and use :class:`VocoderDataset` instead.
-    """
+    """Reads waveforms from a HuggingFace ``Dataset`` (e.g. ``ai4bharat/Rasa``)."""
 
     def __init__(
         self,
