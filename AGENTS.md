@@ -1,26 +1,20 @@
-# AGENTS.md — LLG Neural Vocoder
+# AGENTS.md — Neural Vocoder
 
 This file gives coding agents the context needed to work in this repository.
 
 ## Project overview
 
-- **Name:** LLG neural vocoder (`vocoder` package).
+- **Name:** Indic neural vocoder (`vocoder` package).
 - **Language:** Python 3.12, PyTorch 2.15 (CUDA 13.4 build available).
 - **Purpose:** Convert log-mel spectrograms into raw waveforms. A bidirectional
   transformer encoder over mel frames feeds a HiFi-GAN-style transposed-conv
   waveform decoder. Training is adversarial: reconstruction (multi-resolution
   STFT + log-mel L1) plus a hinge adversarial loss and feature matching against
   multi-period and complex-STFT discriminators.
-- **Layout:** flat package. The directory `vocoder/` *is* the package; there is no
-  nested `vocoder/vocoder`. Import it from the parent directory:
-
-  ```python
-  import sys, os
-  sys.path.insert(0, os.path.dirname(os.getcwd()))  # when CWD is the package dir
-  import vocoder
-  ```
-
-  Or run from `C:\Users\TESS\Documents` (parent) so `import vocoder` resolves.
+- **Layout:** standard package layout. The `vocoder/` subfolder is the
+  Python package, and top-level CLI scripts (`train.py`, `infer.py`,
+  `prepare_dataset.py`) live at the repository root. Run commands and import
+  `vocoder` directly from the repository root.
 - **No git history yet** (branch `main`, no commits). Treat the working tree as
   the source of truth.
 
@@ -39,22 +33,23 @@ This file gives coding agents the context needed to work in this repository.
 
 | File | Responsibility |
 |---|---|
-| `__init__.py` | Public API exports (`Config`, `build_model`, `LLGGenerator`, encoders/decoders). |
-| `config.py` | Nested dataclasses `LLGConfig`, `AudioConfig`, `DataConfig`, `TrainConfig`, `Config`. |
-| `model.py` | `LLGGenerator` (mel -> encoder -> decoder) and `build_model`. |
-| `encoder.py` | `LLGTransformerEncoder` (bidirectional transformer over mel frames). |
-| `decoder.py` | `ResBlock`, `DecoderStage`, `LLGWaveformDecoder` (mel stem + `SiLU(RMSNorm(mel + latent_proj(latent)))` merge + upsampling, linear output head; fully deterministic, no noise input). |
-| `mel.py` | `MelSpectrogram`, `mel_filterbank`, `hz_to_mel`/`mel_to_hz` (Slaney-mel, librosa-compatible). |
-| `losses.py` | `MultiResolutionSTFTLoss`, `ReconstructionLoss` (mel L1 + MR-STFT), `FeatureMatchingLoss`, `HingeGeneratorAdversarialLoss`, `HingeDiscriminatorAdversarialLoss`, `DEFAULT_RESOLUTIONS`. |
-| `discriminator.py` | `PeriodDiscriminator`/`MultiPeriodDiscriminator` (periods 2,3,5,7,11), `ComplexSTFTDiscriminator`/`MultiResolutionDiscriminator` (real+imag as 2 channels), `CombinedDiscriminator` (one forward call over every sub-discriminator). All weight-normalised. |
-| `audio.py` | Audio I/O, resampling, mel-stats load/compute, `scan_audio_files`. |
-| `utils.py` | `set_seed`, `seed_worker`, `count_parameters`. |
+| `vocoder/__init__.py` | Public API exports (`Config`, `build_model`, `VocoderGenerator`, encoders/decoders). |
+| `vocoder/config.py` | Nested dataclasses `VocoderConfig`, `AudioConfig`, `DataConfig`, `TrainConfig`, `Config`. |
+| `vocoder/model.py` | `VocoderGenerator` (mel -> encoder -> decoder) and `build_model`. |
+| `vocoder/encoder.py` | `VocoderEnc` (bidirectional transformer over mel frames). |
+| `vocoder/decoder.py` | `ResBlock`, `DecoderStage`, `VocoderDec` (mel stem + `SiLU(RMSNorm(mel + latent_proj(latent)))` merge + upsampling, linear output head; fully deterministic, no noise input). |
+| `vocoder/mel.py` | `MelSpectrogram`, `mel_filterbank`, `hz_to_mel`/`mel_to_hz` (Slaney-mel, librosa-compatible). |
+| `vocoder/losses.py` | `MultiResolutionSTFTLoss`, `ReconstructionLoss` (mel L1 + MR-STFT), `FeatureMatchingLoss`, `HingeGeneratorAdversarialLoss`, `HingeDiscriminatorAdversarialLoss`, `DEFAULT_RESOLUTIONS`. |
+| `vocoder/discriminator.py` | `PeriodDiscriminator`/`MultiPeriodDiscriminator` (periods 2,3,5,7,11), `ComplexSTFTDiscriminator`/`MultiResolutionDiscriminator` (real+imag as 2 channels), `CombinedDiscriminator` (one forward call over every sub-discriminator). All weight-normalised. |
+| `vocoder/audio.py` | Audio I/O, resampling, mel-stats load/compute, `scan_audio_files`. |
+| `vocoder/utils.py` | `set_seed`, `seed_worker`, `count_parameters`. |
+| `vocoder/data/dataset.py` | `VocoderDataset`, `HFVocoderDataset`, loaders, `waveform_from_row`. |
+| `vocoder/data/collate.py` | `VocoderBatch`, `VocoderCollator`. |
+| `vocoder/data/builders.py` | `build_datasets`, `build_loader` (dataset/loader construction). |
+| `vocoder/components/` | Encoder building blocks (attention, conv, ffn, embeddings, rope, blocks). |
 | `train.py` | Training entrypoint (`main`). |
 | `infer.py` | Checkpoint -> waveform CLI with per-file reconstruction metrics and high-band spectral flatness for the prediction and the reference. |
-| `data/dataset.py` | `VocoderDataset`, `HFVocoderDataset`, loaders, `waveform_from_row`. |
-| `data/collate.py` | `VocoderBatch`, `VocoderCollator`. |
-| `data/builders.py` | `build_datasets`, `build_loader` (dataset/loader construction). |
-| `components/` | Encoder building blocks (attention, conv, ffn, embeddings, rope, blocks). |
+| `prepare_dataset.py` | CLI helper to pre-resample a saved HF dataset to 24 kHz mono WAVs. |
 
 Mel statistics for this corpus live in `data/mel_stats.json` (mean `-7.8165`,
 std `3.8340`); regenerate with `compute_mel_stats` if the front end changes.
@@ -126,8 +121,6 @@ std `3.8340`); regenerate with `compute_mel_stats` if the front end changes.
 Smoke-test the package imports and a forward pass:
 
 ```python
-import sys, os
-sys.path.insert(0, os.path.dirname(os.getcwd()))
 import torch
 from vocoder import Config, build_model
 cfg = Config()
@@ -141,7 +134,7 @@ assert out.shape == (2, 1, 64 * cfg.audio.hop_length)
 Training (one discriminator update, then one generator update, per step):
 
 ```python
-from vocoder.train import main
+from train import main
 from vocoder.config import Config
 cfg = Config()
 # configure data.* ...
@@ -178,9 +171,6 @@ short training loop on a tiny dataset.
 
 ## Notes for agents
 
-- The working directory reported by the harness is the package dir
-  (`.../vocoder`), not its parent. Account for the flat-package import rule
-  above.
 - `.venv/` and `__pycache__/` are present; do not commit them.
 - `runs/` (training output) is created at runtime under `train.out_dir`.
 - Audio backends are tried in order: soundfile -> torchaudio -> stdlib `wave`.

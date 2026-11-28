@@ -4,21 +4,16 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import sys
 import time
 from pathlib import Path
 
 import torch
 
-# Flat-package rule: this directory *is* the package, so import it from the parent.
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-from IndicVocoder.audio import load_audio, save_audio, scan_audio_files  # noqa: E402
-from IndicVocoder.config import AudioConfig, Config, DataConfig, LLGConfig, TrainConfig  # noqa: E402
-from IndicVocoder.losses import ReconstructionLoss  # noqa: E402
-from IndicVocoder.mel import MelSpectrogram  # noqa: E402
-from IndicVocoder.model import LLGGenerator  # noqa: E402
+from vocoder.audio import load_audio, save_audio, scan_audio_files
+from vocoder.config import AudioConfig, Config, DataConfig, TrainConfig, VocoderConfig
+from vocoder.losses import ReconstructionLoss
+from vocoder.mel import MelSpectrogram
+from vocoder.model import VocoderGenerator
 
 __all__ = ["load_config", "load_model", "synthesize", "high_band_flatness", "main"]
 
@@ -26,7 +21,7 @@ __all__ = ["load_config", "load_model", "synthesize", "high_band_flatness", "mai
 def load_config(path: str | Path) -> Config:
     raw = json.loads(Path(path).read_text(encoding="utf-8"))
     cfg = Config(
-        model=LLGConfig(**raw["model"]),
+        model=VocoderConfig(**raw["model"]),
         audio=AudioConfig(**raw["audio"]),
         data=DataConfig(**raw.get("data", {})),
         train=TrainConfig(**raw.get("train", {})),
@@ -38,7 +33,7 @@ def load_model(
     checkpoint: str | Path,
     config: str | Path | None,
     device: torch.device,
-) -> tuple[LLGGenerator, Config, float, float, int]:
+) -> tuple[VocoderGenerator, Config, float, float, int]:
     checkpoint = Path(checkpoint)
     if not checkpoint.exists():
         raise FileNotFoundError(f"checkpoint not found: {checkpoint}")
@@ -52,7 +47,7 @@ def load_model(
 
     state = torch.load(checkpoint, map_location="cpu", weights_only=False)
     sd = state.get("generator", state)
-    model = LLGGenerator(cfg.model)
+    model = VocoderGenerator(cfg.model)
     model.load_state_dict(sd, strict=True)
     model.to(device).eval()
 
@@ -66,7 +61,7 @@ def load_model(
 
 @torch.no_grad()
 def synthesize(
-    model: LLGGenerator,
+    model: VocoderGenerator,
     cfg: Config,
     mel_fn: MelSpectrogram,
     wav: torch.Tensor,

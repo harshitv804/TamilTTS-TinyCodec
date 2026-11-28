@@ -9,10 +9,10 @@ from .attention import GatedMultiHeadAttention
 from .conv import ShortConv
 from .ffn import SwiGLU
 
-__all__ = ["LLGEncoderBlock"]
+__all__ = ["VocoderEncoderBlock"]
 
 
-class LLGEncoderBlock(nn.Module):
+class VocoderEncoderBlock(nn.Module):
     def __init__(self, cfg):
         super().__init__()
 

@@ -1,25 +1,25 @@
-"""Full LLG vocoder: mel -> transformer encoder -> waveform decoder."""
+"""Full neural vocoder: mel -> transformer encoder -> waveform decoder."""
 
 from __future__ import annotations
 
 import torch
 import torch.nn as nn
 
-from .decoder import LLGWaveformDecoder
-from .encoder import LLGTransformerEncoder
+from .decoder import VocoderDec
+from .encoder import VocoderEnc
 
-__all__ = ["LLGGenerator", "build_model"]
+__all__ = ["VocoderGenerator", "build_model"]
 
 
-class LLGGenerator(nn.Module):
+class VocoderGenerator(nn.Module):
     def __init__(self, cfg):
         super().__init__()
         self.cfg = cfg
         self.sample_rate = cfg.sample_rate
         self.upsample_total = cfg.upsample_total
 
-        self.encoder = LLGTransformerEncoder(cfg)
-        self.decoder = LLGWaveformDecoder(cfg)
+        self.encoder = VocoderEnc(cfg)
+        self.decoder = VocoderDec(cfg)
 
     def forward(
         self,
@@ -32,5 +32,5 @@ class LLGGenerator(nn.Module):
         return self.decoder(mel, latent, token_mask)
 
 
-def build_model(cfg) -> LLGGenerator:
-    return LLGGenerator(cfg)
+def build_model(cfg) -> VocoderGenerator:
+    return VocoderGenerator(cfg)

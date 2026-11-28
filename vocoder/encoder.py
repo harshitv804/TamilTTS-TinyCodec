@@ -5,18 +5,18 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 
-from .components import LLGEncoderBlock, MelInputEmbedding, RotaryEmbedding
+from .components import MelInputEmbedding, RotaryEmbedding, VocoderEncoderBlock
 
-__all__ = ["LLGTransformerEncoder"]
+__all__ = ["VocoderEnc"]
 
 
-class LLGTransformerEncoder(nn.Module):
+class VocoderEnc(nn.Module):
     def __init__(self, cfg):
         super().__init__()
 
         self.input_embedding = MelInputEmbedding(cfg)
 
-        self.layers = nn.ModuleList([LLGEncoderBlock(cfg) for _ in range(cfg.num_layers)])
+        self.layers = nn.ModuleList([VocoderEncoderBlock(cfg) for _ in range(cfg.num_layers)])
 
         self.final_norm = nn.RMSNorm(cfg.dim, eps=cfg.norm_eps)
 

@@ -3,16 +3,9 @@
 from __future__ import annotations
 
 import argparse
-import importlib
-import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-
-_ROOT = Path(__file__).resolve().parent
-sys.path.insert(0, str(_ROOT.parent))
-if _ROOT.name != "vocoder":
-    sys.modules.setdefault("vocoder", importlib.import_module(_ROOT.name))
 
 from vocoder.audio import read_audio, read_audio_bytes, resample_audio, save_audio
 from vocoder.data.dataset import load_local_dataset

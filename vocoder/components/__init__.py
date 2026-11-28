@@ -1,7 +1,7 @@
-"""Building blocks of the LLG encoder."""
+"""Building blocks of the vocoder encoder."""
 
 from .attention import GatedMultiHeadAttention
-from .blocks import LLGEncoderBlock
+from .blocks import VocoderEncoderBlock
 from .conv import ShortConv
 from .embeddings import MelInputEmbedding
 from .ffn import SwiGLU
@@ -14,6 +14,6 @@ __all__ = [
     "apply_rope",
     "SwiGLU",
     "GatedMultiHeadAttention",
-    "LLGEncoderBlock",
+    "VocoderEncoderBlock",
     "MelInputEmbedding",
 ]

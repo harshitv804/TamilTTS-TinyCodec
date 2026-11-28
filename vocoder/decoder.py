@@ -10,7 +10,7 @@ from torch.nn.utils.parametrizations import weight_norm
 
 from .components import MelInputEmbedding
 
-__all__ = ["ResBlock", "DecoderStage", "LLGWaveformDecoder"]
+__all__ = ["ResBlock", "DecoderStage", "VocoderDec"]
 
 
 def _weight_norm_convs(module: nn.Module) -> None:
@@ -103,7 +103,7 @@ class DecoderStage(nn.Module):
         return x
 
 
-class LLGWaveformDecoder(nn.Module):
+class VocoderDec(nn.Module):
     """(B, n_mels, T) mel + (B, T, dim) latent -> (B, 1, T * hop_length)."""
 
     def __init__(self, cfg):
@@ -160,7 +160,7 @@ class LLGWaveformDecoder(nn.Module):
         if latent is None:
             raise ValueError(
                 "the decoder requires the encoder latent; call "
-                "LLGGenerator(mel, mask) or pass encoder(mel, mask) explicitly"
+                "VocoderGenerator(mel, mask) or pass encoder(mel, mask) explicitly"
             )
         if latent.shape[:2] != (mel.size(0), mel.size(2)):
             raise ValueError(

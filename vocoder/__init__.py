@@ -1,7 +1,7 @@
-"""LLG neural vocoder."""
+"""Neural vocoder."""
 
-from .config import AudioConfig, Config, DataConfig, LLGConfig, TrainConfig
-from .decoder import DecoderStage, LLGWaveformDecoder, ResBlock
+from .config import AudioConfig, Config, DataConfig, TrainConfig, VocoderConfig
+from .decoder import DecoderStage, ResBlock, VocoderDec
 from .discriminator import (
     CombinedDiscriminator,
     ComplexSTFTDiscriminator,
@@ -9,7 +9,7 @@ from .discriminator import (
     MultiResolutionDiscriminator,
     PeriodDiscriminator,
 )
-from .encoder import LLGTransformerEncoder
+from .encoder import VocoderEnc
 from .losses import (
     FeatureMatchingLoss,
     HingeDiscriminatorAdversarialLoss,
@@ -17,18 +17,18 @@ from .losses import (
     MultiResolutionSTFTLoss,
     ReconstructionLoss,
 )
-from .model import LLGGenerator, build_model
+from .model import VocoderGenerator, build_model
 
 __all__ = [
     "Config",
-    "LLGConfig",
+    "VocoderConfig",
     "AudioConfig",
     "DataConfig",
     "TrainConfig",
-    "LLGGenerator",
+    "VocoderGenerator",
     "build_model",
-    "LLGTransformerEncoder",
-    "LLGWaveformDecoder",
+    "VocoderEnc",
+    "VocoderDec",
     "DecoderStage",
     "ResBlock",
     "MultiResolutionSTFTLoss",

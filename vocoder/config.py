@@ -1,4 +1,4 @@
-"""Configuration objects for the LLG neural vocoder."""
+"""Configuration objects for the neural vocoder."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 __all__ = [
-    "LLGConfig",
+    "VocoderConfig",
     "AudioConfig",
     "DataConfig",
     "TrainConfig",
@@ -15,7 +15,7 @@ __all__ = [
 
 
 @dataclass
-class LLGConfig:
+class VocoderConfig:
     # --- input
     mel_channels: int = 80
 
@@ -334,7 +334,7 @@ class TrainConfig:
 
 @dataclass
 class Config:
-    model: LLGConfig = field(default_factory=LLGConfig)
+    model: VocoderConfig = field(default_factory=VocoderConfig)
     audio: AudioConfig = field(default_factory=AudioConfig)
     data: DataConfig = field(default_factory=DataConfig)
     train: TrainConfig = field(default_factory=TrainConfig)

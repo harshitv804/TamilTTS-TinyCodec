@@ -1,27 +1,16 @@
-"""Training entrypoint for the LLG neural vocoder."""
+"""Training entrypoint for the neural vocoder."""
 
 from __future__ import annotations
 
-import importlib
 import json
 import math
 import os
-import sys
 from pathlib import Path
-
-# Make the package importable when this file is run as a script from the
-# package directory (flat-package layout: parent dir must be on sys.path).
-_ROOT = Path(__file__).resolve().parent
-sys.path.insert(0, str(_ROOT.parent))
-if _ROOT.name != "vocoder":
-    # The checkout directory is not literally named "vocoder" (e.g. the repo
-    # was cloned as "IndicVocoder"). Expose the local package under that name
-    # so the absolute ``vocoder.*`` imports below resolve to this checkout.
-    sys.modules["vocoder"] = importlib.import_module(_ROOT.name)
 
 import torch
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import LambdaLR
+
 from vocoder.audio import load_mel_stats
 from vocoder.config import Config
 from vocoder.csv_logger import CSVLogger
@@ -33,7 +22,7 @@ from vocoder.losses import (
     HingeGeneratorAdversarialLoss,
     ReconstructionLoss,
 )
-from vocoder.model import LLGGenerator
+from vocoder.model import VocoderGenerator
 from vocoder.utils import count_parameters, set_seed
 
 __all__ = ["main"]
@@ -136,7 +125,7 @@ def main(cfg: Config | None = None) -> None:
     )
 
     # Full model is initialized in fp32; autocast handles bf16 compute.
-    generator = LLGGenerator(cfg.model).to(device)
+    generator = VocoderGenerator(cfg.model).to(device)
     generator_total, generator_trainable = count_parameters(generator)
     print(
         f"[generator] {generator_total / 1e6:.2f}M params "
@@ -299,8 +288,9 @@ def main(cfg: Config | None = None) -> None:
                 # Real features are recomputed from the discriminator that was
                 # just updated, so feature matching compares two views of the
                 # same weights instead of chasing a target one step old.
-                with torch.no_grad(), torch.autocast(
-                    device_type=device.type, dtype=torch.bfloat16
+                with (
+                    torch.no_grad(),
+                    torch.autocast(device_type=device.type, dtype=torch.bfloat16),
                 ):
                     _, real_features = discriminator(real_segment)
 
@@ -316,8 +306,7 @@ def main(cfg: Config | None = None) -> None:
                     generator_loss = (
                         reconstruction_loss
                         + cfg.train.adversarial_loss_weight * adversarial_loss
-                        + cfg.train.feature_matching_loss_weight
-                        * feature_matching_loss
+                        + cfg.train.feature_matching_loss_weight * feature_matching_loss
                     )
 
                 generator_optimizer.zero_grad(set_to_none=True)
@@ -387,8 +376,12 @@ def main(cfg: Config | None = None) -> None:
                             feature_matching_loss=float(feature_matching_loss),
                             discriminator_loss=float(discriminator_loss),
                             val_reconstruction_loss=val_loss,
-                            generator_learning_rate=generator_optimizer.param_groups[0]["lr"],
-                            discriminator_learning_rate=discriminator_optimizer.param_groups[0]["lr"],
+                            generator_learning_rate=generator_optimizer.param_groups[0][
+                                "lr"
+                            ],
+                            discriminator_learning_rate=discriminator_optimizer.param_groups[
+                                0
+                            ]["lr"],
                         )
                         print(
                             f"[val] step: {step} | "
