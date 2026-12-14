@@ -124,7 +124,7 @@ class MelSpectrogram(nn.Module):
                 raise ValueError(f"expected 1 audio channel, got {wav.size(1)}")
             wav = wav.squeeze(1)
         elif wav.dim() != 2:
-            raise ValueError(f"expected (N,), (B, N) or (B, 1, N); got {tuple(wav.shape)}")
+            raise ValueError(f"expected (N,), (B, N) or (B, 1, N), got {tuple(wav.shape)}")
 
         if wav.size(-1) < self.cfg.n_fft:
             wav = F.pad(wav, (0, self.cfg.n_fft - wav.size(-1)))

@@ -173,8 +173,8 @@ def resample_audio(wav: torch.Tensor, orig_sr: int, new_sr: int) -> torch.Tensor
         if key not in _RESAMPLE_WARNED:
             _RESAMPLE_WARNED.add(key)
             warnings.warn(
-                f"resampling {orig_sr} Hz -> {new_sr} Hz with the built-in sinc "
-                "resampler; install a matching torchaudio build for the fast path.",
+                f"resampling {orig_sr} Hz to {new_sr} Hz with the built-in sinc "
+                "resampler. Install a matching torchaudio build for the fast path.",
                 stacklevel=2,
             )
         return _sinc_resample(wav, orig_sr, new_sr)
@@ -289,7 +289,7 @@ def load_mel_stats(
     path = Path(path)
     if not path.exists():
         warnings.warn(
-            f"mel stats file {path} not found; using fallback mean={fallback_mean} "
+            f"mel stats file {path} not found. Using fallback mean={fallback_mean} "
             f"std={fallback_std}. Run compute_mel_stats for better normalization.",
             stacklevel=2,
         )

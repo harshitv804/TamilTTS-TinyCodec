@@ -1,4 +1,4 @@
-"""Training objectives: reconstruction, adversarial and feature matching."""
+"""Training objectives: waveform/STFT/mel reconstruction, adversarial and feature matching."""
 
 from __future__ import annotations
 
@@ -13,13 +13,11 @@ __all__ = [
     "MultiResolutionSTFTLoss",
     "ReconstructionLoss",
     "FeatureMatchingLoss",
-    "HingeGeneratorAdversarialLoss",
-    "HingeDiscriminatorAdversarialLoss",
+    "GeneratorAdversarialLoss",
+    "DiscriminatorAdversarialLoss",
     "DEFAULT_RESOLUTIONS",
 ]
 
-# (n_fft, hop_length, win_length) - covers roughly 23 ms .. 93 ms windows at
-# 22.05 kHz, i.e. both fine harmonic detail and coarse envelope.
 DEFAULT_RESOLUTIONS = (
     (1024, 256, 1024),
     (2048, 512, 2048),
@@ -87,7 +85,7 @@ class _STFTResolution(nn.Module):
         pred: torch.Tensor,
         target: torch.Tensor,
         wav_mask: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if pred.size(-1) < self.n_fft:
             pad = self.n_fft - pred.size(-1)
             pred = F.pad(pred, (0, pad))
@@ -109,18 +107,22 @@ class _STFTResolution(nn.Module):
         target_norm = torch.linalg.vector_norm(mag_t, dim=(-2, -1))
         sc = (diff_norm / (target_norm + self.eps)).mean()
 
+        # linear-magnitude L1
+        lin_diff = (mag_p - mag_t).abs()
         # log-magnitude L1
         log_p = torch.log(mag_p.clamp_min(self.eps))
         log_t = torch.log(mag_t.clamp_min(self.eps))
-        diff = (log_p - log_t).abs()
+        log_diff = (log_p - log_t).abs()
 
         if frame_mask is not None:
             denom = (frame_mask.sum() * mag_p.size(-2)).clamp_min(1.0)
-            logmag = (diff * frame_mask).sum() / denom
+            mag_l1 = (lin_diff * frame_mask).sum() / denom
+            logmag = (log_diff * frame_mask).sum() / denom
         else:
-            logmag = diff.mean()
+            mag_l1 = lin_diff.mean()
+            logmag = log_diff.mean()
 
-        return sc, logmag
+        return sc, logmag, mag_l1
 
 
 class MultiResolutionSTFTLoss(nn.Module):
@@ -132,15 +134,18 @@ class MultiResolutionSTFTLoss(nn.Module):
     ):
         super().__init__()
         self.resolutions = nn.ModuleList(
-            [_STFTResolution(n_fft, hop, win, center=center, eps=eps) for n_fft, hop, win in resolutions]
+            [
+                _STFTResolution(n_fft, hop, win, center=center, eps=eps)
+                for n_fft, hop, win in resolutions
+            ]
         )
 
-    def forward(
+    def forward_detailed(
         self,
         pred: torch.Tensor,
         target: torch.Tensor,
         wav_mask: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         pred = _as_waveform(pred)
         target = _as_waveform(target)
 
@@ -152,32 +157,51 @@ class MultiResolutionSTFTLoss(nn.Module):
 
             sc_total = pred.new_zeros(())
             lm_total = pred.new_zeros(())
+            mag_total = pred.new_zeros(())
             for res in self.resolutions:
-                sc, logmag = res(pred, target, wav_mask)
+                sc, logmag, mag_l1 = res(pred, target, wav_mask)
                 sc_total = sc_total + sc
                 lm_total = lm_total + logmag
+                mag_total = mag_total + mag_l1
 
             n = len(self.resolutions)
-            return sc_total / n, lm_total / n, (sc_total + lm_total) / n
+            return (
+                sc_total / n,
+                lm_total / n,
+                mag_total / n,
+                (sc_total + lm_total + mag_total) / n,
+            )
+
+    def forward(
+        self,
+        pred: torch.Tensor,
+        target: torch.Tensor,
+        wav_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        sc, logmag, _, total = self.forward_detailed(pred, target, wav_mask)
+        return sc, logmag, total
 
 
 class ReconstructionLoss(nn.Module):
-    """Weighted sum of multi-resolution STFT and log-mel L1 losses."""
+    """Weighted sum of waveform L1, multi-resolution STFT, and log-mel L1 losses."""
 
     def __init__(
         self,
         audio_cfg: AudioConfig,
         mel_mean: float | None = None,
         mel_std: float | None = None,
+        wav_weight: float = 1.0,
         stft_weight: float = 1.0,
         mel_weight: float = 1.0,
+        codec_hop: int | None = None,
         resolutions: tuple[tuple[int, int, int], ...] = DEFAULT_RESOLUTIONS,
     ):
         super().__init__()
-        self.hop_length = int(audio_cfg.hop_length)
+        self.audio_hop = int(audio_cfg.hop_length)
+        self.codec_hop = int(audio_cfg.hop_length if codec_hop is None else codec_hop)
         self.stft_loss = MultiResolutionSTFTLoss(resolutions=resolutions)
-        # Same front end (and therefore same normalization) as the dataset.
         self.mel_fn = MelSpectrogram(audio_cfg, mean=mel_mean, std=mel_std)
+        self.wav_weight = float(wav_weight)
         self.stft_weight = float(stft_weight)
         self.mel_weight = float(mel_weight)
 
@@ -185,50 +209,72 @@ class ReconstructionLoss(nn.Module):
         self,
         pred_wav: torch.Tensor,
         target_wav: torch.Tensor,
-        target_mel: torch.Tensor,
-        mel_mask: torch.Tensor | None = None,
+        token_mask: torch.Tensor | None = None,
+        wav_mask: torch.Tensor | None = None,
+        target_mel: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         pred = _as_waveform(pred_wav)
         target = _as_waveform(target_wav)
 
-        wav_mask = None
-        if mel_mask is not None:
-            # Frame mask -> sample mask. For the contiguous prefix produced by
-            # the collator this is identical to ``arange(n) < lengths * hop``,
-            # but it keeps ``mel_mask`` the single source of truth and avoids
-            # carrying a (B, T * hop) tensor through the batch.
+        with torch.autocast(device_type=pred.device.type, enabled=False):
+            pred = pred.float()
+            target = target.float()
             n = pred.size(-1)
-            wav_mask = mel_mask.to(pred.device).repeat_interleave(self.hop_length, dim=-1)
-            wav_mask = wav_mask[..., :n]
-            if wav_mask.size(-1) < n:
-                wav_mask = F.pad(wav_mask, (0, n - wav_mask.size(-1)))
-            # Padded samples must not influence either branch of the loss.
-            pred = pred * wav_mask.to(pred.dtype)
-            target = target * wav_mask.to(target.dtype)
 
-        sc, logmag, stft_total = self.stft_loss(pred, target, wav_mask)
+            if wav_mask is None and token_mask is not None:
+                wav_mask = token_mask.to(pred.device).repeat_interleave(
+                    self.codec_hop, dim=-1
+                )
+            if wav_mask is not None:
+                wav_mask = wav_mask.to(pred.device).bool()[..., :n]
+                if wav_mask.size(-1) < n:
+                    wav_mask = F.pad(wav_mask, (0, n - wav_mask.size(-1)))
+                m_wav = wav_mask.to(pred.dtype)
+                pred = pred * m_wav
+                target = target * m_wav
+                wav_l1 = (pred - target).abs().sum() / m_wav.sum().clamp_min(1.0)
+            else:
+                wav_l1 = (pred - target).abs().mean()
 
-        # mel reconstruction on the generated waveform
-        pred_mel = self.mel_fn(pred)
-        frames = target_mel.size(-1)
-        pred_mel = pred_mel[..., :frames]
-        if pred_mel.size(-1) < frames:
-            pred_mel = F.pad(pred_mel, (0, frames - pred_mel.size(-1)))
+            sc, logmag, mag_l1, stft_total = self.stft_loss.forward_detailed(
+                pred, target, wav_mask
+            )
 
-        diff = (pred_mel - target_mel).abs()
-        if mel_mask is not None:
-            m = mel_mask[:, None, :].to(diff.dtype)
-            mel_l1 = (diff * m).sum() / (m.sum() * diff.size(-2)).clamp_min(1.0)
-        else:
-            mel_l1 = diff.mean()
+            pred_mel = self.mel_fn(pred)
+            if target_mel is None:
+                target_mel = self.mel_fn(target)
+            frames = min(pred_mel.size(-1), target_mel.size(-1))
+            pred_mel = pred_mel[..., :frames]
+            target_mel = target_mel[..., :frames]
 
-        total = self.stft_weight * stft_total + self.mel_weight * mel_l1
+            mel_diff = (pred_mel - target_mel).abs()
+            if wav_mask is not None:
+                mel_frame_mask = _frames_from_mask(
+                    wav_mask,
+                    frames,
+                    self.audio_hop,
+                    self.mel_fn.cfg.n_fft,
+                    self.mel_fn.cfg.center,
+                ).to(mel_diff.dtype)
+                mel_l1 = (mel_diff * mel_frame_mask).sum() / (
+                    mel_frame_mask.sum() * mel_diff.size(-2)
+                ).clamp_min(1.0)
+            else:
+                mel_l1 = mel_diff.mean()
+
+            total = (
+                self.wav_weight * wav_l1
+                + self.stft_weight * stft_total
+                + self.mel_weight * mel_l1
+            )
 
         parts = {
             "loss": float(total.detach()),
+            "wav": float(wav_l1.detach()),
             "stft": float(stft_total.detach()),
             "stft_sc": float(sc.detach()),
             "stft_logmag": float(logmag.detach()),
+            "stft_mag": float(mag_l1.detach()),
             "mel": float(mel_l1.detach()),
         }
         return total, parts
@@ -242,76 +288,63 @@ class FeatureMatchingLoss(nn.Module):
         real_features: list[list[torch.Tensor]],
         fake_features: list[list[torch.Tensor]],
     ) -> torch.Tensor:
-        if len(real_features) != len(fake_features):
-            raise ValueError(
-                "real_features and fake_features must come from the same "
-                f"discriminators; got {len(real_features)} and "
-                f"{len(fake_features)}"
-            )
-
-        total: torch.Tensor | None = None
-        layers = 0
-        for real_maps, fake_maps in zip(real_features, fake_features):
-            if len(real_maps) != len(fake_maps):
-                raise ValueError(
-                    "real and fake feature maps differ in layer count: "
-                    f"{len(real_maps)} and {len(fake_maps)}"
-                )
-            for real_map, fake_map in zip(real_maps, fake_maps):
-                distance = (real_map.detach().float() - fake_map.float()).abs().mean()
-                total = distance if total is None else total + distance
-                layers += 1
-
-        if total is None:
+        distances = [
+            F.l1_loss(real.detach().float(), fake.float())
+            for real_maps, fake_maps in zip(real_features, fake_features, strict=True)
+            for real, fake in zip(real_maps, fake_maps, strict=True)
+        ]
+        if not distances:
             raise ValueError("no feature maps to match")
-        return total / layers
+        return torch.stack(distances).mean()
 
 
-class HingeGeneratorAdversarialLoss(nn.Module):
-    """Hinge generator objective: ``-mean(D(fake))`` over all sub-discriminators."""
+class _AdversarialLoss(nn.Module):
+    """Shared hinge / LSGAN mode validation."""
 
-    def forward(
-        self, fake_scores: list[torch.Tensor]
-    ) -> torch.Tensor:
-        total: torch.Tensor | None = None
-        for score in fake_scores:
-            term = -score.float().mean()
-            total = term if total is None else total + term
-        if total is None:
+    def __init__(self, mode: str = "hinge"):
+        super().__init__()
+        self.mode = str(mode).lower()
+        if self.mode not in ("hinge", "lsgan"):
+            raise ValueError(f"adv mode must be 'hinge' or 'lsgan', got {mode!r}")
+
+
+class GeneratorAdversarialLoss(_AdversarialLoss):
+    """Generator adversarial objective averaged over sub-discriminators."""
+
+    def forward(self, fake_scores: list[torch.Tensor]) -> torch.Tensor:
+        if not fake_scores:
             raise ValueError("no discriminator scores")
-        return total / len(fake_scores)
+        if self.mode == "hinge":
+            terms = [-score.float().mean() for score in fake_scores]
+        else:
+            terms = [(score.float() - 1.0).pow(2).mean() for score in fake_scores]
+        return torch.stack(terms).mean()
 
 
-class HingeDiscriminatorAdversarialLoss(nn.Module):
-    """Hinge discriminator objective over every sub-discriminator score."""
+class DiscriminatorAdversarialLoss(_AdversarialLoss):
+    """Discriminator adversarial objective over every sub-discriminator."""
 
     def forward(
         self,
         real_scores: list[torch.Tensor],
         fake_scores: list[torch.Tensor],
     ) -> tuple[torch.Tensor, dict[str, float]]:
-        if len(real_scores) != len(fake_scores):
-            raise ValueError(
-                "real_scores and fake_scores must have the same length; got "
-                f"{len(real_scores)} and {len(fake_scores)}"
-            )
         if not real_scores:
             raise ValueError("no discriminator scores")
-
-        real_loss: torch.Tensor | None = None
-        fake_loss: torch.Tensor | None = None
-        for real, fake in zip(real_scores, fake_scores):
-            real_term = F.relu(1.0 - real.float()).mean()
-            fake_term = F.relu(1.0 + fake.float()).mean()
-            real_loss = real_term if real_loss is None else real_loss + real_term
-            fake_loss = fake_term if fake_loss is None else fake_loss + fake_term
-
-        n = len(real_scores)
-        real_loss = real_loss / n
-        fake_loss = fake_loss / n
-        total = real_loss + fake_loss
-        return total, {
+        if len(real_scores) != len(fake_scores):
+            raise ValueError(
+                "real_scores and fake_scores must have the same length. Got "
+                f"{len(real_scores)} and {len(fake_scores)}"
+            )
+        if self.mode == "hinge":
+            real_terms = [F.relu(1.0 - r.float()).mean() for r in real_scores]
+            fake_terms = [F.relu(1.0 + f.float()).mean() for f in fake_scores]
+        else:
+            real_terms = [(r.float() - 1.0).pow(2).mean() for r in real_scores]
+            fake_terms = [f.float().pow(2).mean() for f in fake_scores]
+        real_loss = torch.stack(real_terms).mean()
+        fake_loss = torch.stack(fake_terms).mean()
+        return real_loss + fake_loss, {
             "real": float(real_loss.detach()),
             "fake": float(fake_loss.detach()),
         }
-

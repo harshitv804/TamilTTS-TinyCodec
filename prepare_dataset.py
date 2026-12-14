@@ -1,14 +1,19 @@
-"""Pre-resample a saved HF audio dataset to 24 kHz mono WAV files."""
+"""Pre-resample a saved HF audio dataset to 24 kHz mono WAV files for TamilTTS-TinyCodec."""
 
 from __future__ import annotations
 
 import argparse
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from vocoder.audio import read_audio, read_audio_bytes, resample_audio, save_audio
-from vocoder.data.dataset import load_local_dataset
+_SRC_DIR = Path(__file__).resolve().parent / "src"
+if _SRC_DIR.is_dir() and str(_SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(_SRC_DIR))
+
+from tinycodec.audio import read_audio, read_audio_bytes, resample_audio, save_audio
+from tinycodec.data.dataset import load_local_dataset
 
 
 def _extract(row, audio_column: str):
@@ -30,7 +35,7 @@ def main() -> None:
     parser.add_argument("--sample-rate", type=int, default=24000)
     parser.add_argument("--audio-column", default="audio")
     parser.add_argument("--workers", type=int, default=8)
-    parser.add_argument("--max-seconds", type=float, default=15.0)
+    parser.add_argument("--max-seconds", type=float, default=60.0)
     parser.add_argument("--min-seconds", type=float, default=0.35)
     parser.add_argument("--shard", type=int, default=1000, help="files per subdirectory")
     parser.add_argument("--limit", type=int, default=0, help="only process the first N rows")

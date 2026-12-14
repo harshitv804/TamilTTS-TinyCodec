@@ -1,4 +1,4 @@
-"""Discriminators for adversarial vocoder training."""
+"""Discriminators for adversarial TamilTTS-TinyCodec training."""
 
 from __future__ import annotations
 
@@ -18,13 +18,13 @@ __all__ = [
     "DEFAULT_STFT_RESOLUTIONS",
 ]
 
-# HiFi-GAN periods: mostly coprime, so the residual periodic patterns the
-# waveform does not share at every stride get exposed.
+# HiFi-GAN periods are mostly coprime, so each stride exposes residual periodic
+# patterns that the waveform does not share.
 DEFAULT_PERIODS = (2, 3, 5, 7, 11)
 
-# (n_fft, hop_length, win_length) - the same spans as the reconstruction STFT,
-# kept as a separate list because discriminators want a coarser time axis than
-# the loss does.
+# Each entry is (n_fft, hop_length, win_length), the same spans as the
+# reconstruction STFT. This list is separate because discriminators want a
+# coarser time axis than the loss does.
 DEFAULT_STFT_RESOLUTIONS = (
     (1024, 256, 1024),
     (2048, 512, 2048),
@@ -34,14 +34,13 @@ DEFAULT_STFT_RESOLUTIONS = (
 
 def _weight_norm_convs(module: nn.Module) -> None:
     """Apply weight normalization to every conv in ``module``."""
-    convs = [m for m in module.modules() if isinstance(m, nn.Conv2d)]
-    for conv in convs:
-        if not parametrize.is_parametrized(conv):
+    for conv in module.modules():
+        if isinstance(conv, nn.Conv2d) and not parametrize.is_parametrized(conv):
             weight_norm(conv)
 
 
 def _as_flat_waveform(x: torch.Tensor) -> torch.Tensor:
-    """(B, 1, T) or (B, T) -> (B, T)."""
+    """Reshape (B, 1, T) or (B, T) to (B, T)."""
     if x.dim() == 3:
         if x.size(1) != 1:
             raise ValueError(f"expected mono waveform, got {x.size(1)} channels")
@@ -60,7 +59,6 @@ class PeriodDiscriminator(nn.Module):
         channels: tuple[int, ...] = (1, 32, 128, 512, 1024),
         kernel_size: int = 5,
         stride: int = 3,
-        negative_slope: float = 0.1,
     ):
         super().__init__()
         if period < 2:
@@ -68,7 +66,6 @@ class PeriodDiscriminator(nn.Module):
         if len(channels) < 2:
             raise ValueError("channels must list input and at least one output width")
         self.period = int(period)
-        self.negative_slope = float(negative_slope)
 
         self.convs = nn.ModuleList(
             [
@@ -105,23 +102,18 @@ class PeriodDiscriminator(nn.Module):
 
         features: list[torch.Tensor] = []
         for conv in self.convs:
-            x = F.leaky_relu(conv(x), self.negative_slope)
+            x = F.silu(conv(x))
             features.append(x)
         score = self.conv_post(x)
         return score.flatten(1), features
 
 
-class MultiPeriodDiscriminator(nn.Module):
-    """One :class:`PeriodDiscriminator` per entry of ``periods``."""
+class _MultiDiscriminator(nn.Module):
+    """Run one sub-discriminator per entry and collect scores and features."""
 
-    def __init__(self, periods: tuple[int, ...] = DEFAULT_PERIODS):
+    def __init__(self, discriminators: list[nn.Module]):
         super().__init__()
-        if not periods:
-            raise ValueError("periods must not be empty")
-        self.periods = tuple(int(p) for p in periods)
-        self.discriminators = nn.ModuleList(
-            [PeriodDiscriminator(p) for p in self.periods]
-        )
+        self.discriminators = nn.ModuleList(discriminators)
 
     def forward(
         self, waveform: torch.Tensor
@@ -135,6 +127,17 @@ class MultiPeriodDiscriminator(nn.Module):
         return scores, features
 
 
+class MultiPeriodDiscriminator(_MultiDiscriminator):
+    """One :class:`PeriodDiscriminator` per entry of ``periods``."""
+
+    def __init__(self, periods: tuple[int, ...] = DEFAULT_PERIODS):
+        if not periods:
+            raise ValueError("periods must not be empty")
+        periods = tuple(int(p) for p in periods)
+        super().__init__([PeriodDiscriminator(p) for p in periods])
+        self.periods = periods
+
+
 class ComplexSTFTDiscriminator(nn.Module):
     """Complex STFT with real/imaginary as 2 channels, judged by 2D convolutions."""
 
@@ -146,7 +149,6 @@ class ComplexSTFTDiscriminator(nn.Module):
         channels: tuple[int, ...] = (2, 32, 64, 128, 256),
         strides: tuple[int, ...] = (2, 2, 2, 2),
         kernel_size: int = 3,
-        negative_slope: float = 0.1,
     ):
         super().__init__()
         win_length = n_fft if win_length is None else int(win_length)
@@ -162,7 +164,6 @@ class ComplexSTFTDiscriminator(nn.Module):
         self.n_fft = int(n_fft)
         self.hop_length = int(hop_length)
         self.win_length = win_length
-        self.negative_slope = float(negative_slope)
 
         self.register_buffer(
             "window", torch.hann_window(win_length), persistent=False
@@ -208,49 +209,37 @@ class ComplexSTFTDiscriminator(nn.Module):
     def forward(
         self, waveform: torch.Tensor
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
-        x = self.complex_spectrogram(waveform)
-        # The STFT is precision sensitive; keep it and its convolutions in
+        # The STFT is precision sensitive. Keep it and its convolutions in
         # fp32 even under autocast.
-        with torch.autocast(device_type=x.device.type, enabled=False):
-            x = x.float()
+        with torch.autocast(device_type=waveform.device.type, enabled=False):
+            x = self.complex_spectrogram(waveform).float()
             features: list[torch.Tensor] = []
             for conv in self.convs:
-                x = F.leaky_relu(conv(x), self.negative_slope)
+                x = F.silu(conv(x))
                 features.append(x)
             score = self.conv_post(x)
         return score.flatten(1), features
 
 
-class MultiResolutionDiscriminator(nn.Module):
+class MultiResolutionDiscriminator(_MultiDiscriminator):
     """One :class:`ComplexSTFTDiscriminator` per (n_fft, hop, win) resolution."""
 
     def __init__(
         self,
         resolutions: tuple[tuple[int, int, int], ...] = DEFAULT_STFT_RESOLUTIONS,
     ):
-        super().__init__()
         if not resolutions:
             raise ValueError("resolutions must not be empty")
-        self.resolutions = tuple(
+        resolutions = tuple(
             (int(n_fft), int(hop), int(win)) for n_fft, hop, win in resolutions
         )
-        self.discriminators = nn.ModuleList(
+        super().__init__(
             [
                 ComplexSTFTDiscriminator(n_fft, hop, win)
-                for n_fft, hop, win in self.resolutions
+                for n_fft, hop, win in resolutions
             ]
         )
-
-    def forward(
-        self, waveform: torch.Tensor
-    ) -> tuple[list[torch.Tensor], list[list[torch.Tensor]]]:
-        scores: list[torch.Tensor] = []
-        features: list[list[torch.Tensor]] = []
-        for discriminator in self.discriminators:
-            score, feature = discriminator(waveform)
-            scores.append(score)
-            features.append(feature)
-        return scores, features
+        self.resolutions = resolutions
 
 
 class CombinedDiscriminator(nn.Module):

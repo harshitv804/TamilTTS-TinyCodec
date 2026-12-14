@@ -26,28 +26,51 @@ venv/
 env/
 ENV/
 
-# Training outputs
+# Checkpoints & training outputs (saved outside src/)
+checkpoints/*
+!checkpoints/.gitkeep
 runs/
 out/
 *.pt
 *.pth
 *.ckpt
 
-# Data / artifacts
-data/mel_stats.json
+# Logs (saved outside src/)
+logs/*
+!logs/.gitkeep
+*.log
+*.csv
+metrics.jsonl
+
+# Datasets & audio artifacts
 dataset/
+data/train/
+data/val/
+tamil_tts_arrow/
 indic_audio_mixed_val/
 *.wav
 *.flac
 *.ogg
 *.mp3
+*.arrow
+*.npy
+*.npz
 
-# Local scripts
+# Interrupted/atomic checkpoint writes
+*.tmp
+*.pt.tmp
+*.bak
+
+# Local scratch scripts & visualizations
 plot_compare.py
+.diag_codebook.py
+.sweep.py
+*.html
+*.png
+test.ipynb
 
-# Logs
-*.log
-metrics.jsonl
+# Agent scratch
+.agents/
 
 # IDE / OS
 .vscode/
@@ -57,4 +80,3 @@ Thumbs.db
 
 # Jupyter
 .ipynb_checkpoints/
-test.ipynb

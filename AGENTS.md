@@ -1,54 +1,64 @@
-# AGENTS.md — Neural Vocoder
+# AGENTS.md: TamilTTS-TinyCodec
 
 This file gives coding agents the context needed to work in this repository.
 
 ## Project overview
 
-- **Name:** Indic neural vocoder (`vocoder` package).
+- **Name:** TamilTTS-TinyCodec (`tinycodec` package under `src/tinycodec/`).
 - **Language:** Python 3.12, PyTorch 2.15 (CUDA 13.4 build available).
-- **Purpose:** Convert log-mel spectrograms into raw waveforms. A bidirectional
-  transformer encoder over mel frames feeds a HiFi-GAN-style transposed-conv
-  waveform decoder. Training is adversarial: reconstruction (multi-resolution
-  STFT + log-mel L1) plus a hinge adversarial loss and feature matching against
-  multi-period and complex-STFT discriminators.
-- **Layout:** standard package layout. The `vocoder/` subfolder is the
-  Python package, and top-level CLI scripts (`train.py`, `infer.py`,
-  `prepare_dataset.py`) live at the repository root. Run commands and import
-  `vocoder` directly from the repository root.
-- **No git history yet** (branch `main`, no commits). Treat the working tree as
-  the source of truth.
+- **Purpose:** Encode 24 kHz raw waveforms into discrete **12 Hz** Residual
+  Vector Quantization (RVQ) tokens for Tamil TTS, and reconstruct 24 kHz
+  waveforms from those tokens. The encoder is a depthwise-separable ConvNeXt
+  ladder with 1000x total stride (24 Hz), a RoPE + SwiGLU Transformer stack,
+  and a 2x bottleneck downsampler (12 Hz). A factorized L2-normalized RVQ sits
+  between encoder and decoder. The decoder mirrors the encoder: a 2x bottleneck
+  upsampler, a RoPE + SwiGLU Transformer stack, and a ConvNeXt transposed-conv
+  and DWConv waveform head. Training combines waveform L1 (`L_wav`),
+  multi-resolution STFT (`L_STFT`), log-mel L1 (`L_mel`), RVQ
+  commitment/codebook (`L_vq`), hinge/LSGAN adversarial (`L_adv`), and feature
+  matching (`L_fm`).
+- **Layout:** `src/` package layout. The `src/tinycodec/` subfolder holds the
+  entire codec library, top-level CLI scripts (`train.py`, `infer.py`,
+  `export.py`, `prepare_dataset.py`) live at the repository root, and runtime
+  outputs (`checkpoints/`, `logs/`) live outside `src/` at the repository root.
 
 ## Environment
 
-- Virtualenv: `.venv/` inside the package directory (Windows). Python:
+- Virtualenv: `.venv/` inside the repository root (Windows). Python:
   `.venv\Scripts\python.exe`.
-- Only hard dependencies: `torch`, `numpy`. Optional, gracefully handled when
-  missing: `soundfile`/`torchaudio` (audio I/O & resampling), `datasets`
-  (HuggingFace corpora). The stdlib `wave` module is
-  the fallback for WAV read/write.
+- Only hard dependencies: `torch`, `numpy`. Optional, skipped when missing:
+  `soundfile`/`torchaudio` (audio I/O and resampling), `datasets`
+  (HuggingFace corpora). The stdlib `wave` module is the fallback for WAV
+  read/write.
 - No `pip` is installed in the venv; do not attempt `pip install`. If a new
   dependency is genuinely required, ask the user.
+- Root CLI scripts automatically prepend `src/` to `sys.path`. For standalone
+  Python one-liners without editable install, set `PYTHONPATH=src`.
 
 ## Module map
 
 | File | Responsibility |
 |---|---|
-| `vocoder/__init__.py` | Public API exports (`Config`, `build_model`, `VocoderGenerator`, encoders/decoders). |
-| `vocoder/config.py` | Nested dataclasses `VocoderConfig`, `AudioConfig`, `DataConfig`, `TrainConfig`, `Config`. |
-| `vocoder/model.py` | `VocoderGenerator` (mel -> encoder -> decoder) and `build_model`. |
-| `vocoder/encoder.py` | `VocoderEnc` (bidirectional transformer over mel frames). |
-| `vocoder/decoder.py` | `ResBlock`, `DecoderStage`, `VocoderDec` (mel stem + `SiLU(RMSNorm(mel + latent_proj(latent)))` merge + upsampling, linear output head; fully deterministic, no noise input). |
-| `vocoder/mel.py` | `MelSpectrogram`, `mel_filterbank`, `hz_to_mel`/`mel_to_hz` (Slaney-mel, librosa-compatible). |
-| `vocoder/losses.py` | `MultiResolutionSTFTLoss`, `ReconstructionLoss` (mel L1 + MR-STFT), `FeatureMatchingLoss`, `HingeGeneratorAdversarialLoss`, `HingeDiscriminatorAdversarialLoss`, `DEFAULT_RESOLUTIONS`. |
-| `vocoder/discriminator.py` | `PeriodDiscriminator`/`MultiPeriodDiscriminator` (periods 2,3,5,7,11), `ComplexSTFTDiscriminator`/`MultiResolutionDiscriminator` (real+imag as 2 channels), `CombinedDiscriminator` (one forward call over every sub-discriminator). All weight-normalised. |
-| `vocoder/audio.py` | Audio I/O, resampling, mel-stats load/compute, `scan_audio_files`. |
-| `vocoder/utils.py` | `set_seed`, `seed_worker`, `count_parameters`. |
-| `vocoder/data/dataset.py` | `VocoderDataset`, `HFVocoderDataset`, loaders, `waveform_from_row`. |
-| `vocoder/data/collate.py` | `VocoderBatch`, `VocoderCollator`. |
-| `vocoder/data/builders.py` | `build_datasets`, `build_loader` (dataset/loader construction). |
-| `vocoder/components/` | Encoder building blocks (attention, conv, ffn, embeddings, rope, blocks). |
-| `train.py` | Training entrypoint (`main`). |
-| `infer.py` | Checkpoint -> waveform CLI with per-file reconstruction metrics and high-band spectral flatness for the prediction and the reference. |
+| `src/tinycodec/__init__.py` | Public API exports (`Config`, `build_model`, `AudioCodec`, encoder/RVQ/decoder, Transformer/conv components, losses). |
+| `src/tinycodec/config.py` | Nested dataclasses `CodecConfig` (`TinyCodecConfig` alias), `AudioConfig`, `DataConfig`, `TrainConfig`, `Config`. |
+| `src/tinycodec/model.py` | `AudioCodec` (`TinyCodec` alias; `waveform -> encoder -> RVQ -> decoder`, plus `encode()` and `decode()`) and `build_model`. |
+| `src/tinycodec/encoder.py` | `EncoderStage`, `AudioEncoder` (ConvNeXt downsampler + RoPE Transformer stack + bottleneck downsampler). |
+| `src/tinycodec/quantizer.py` | `VectorQuantizer`, `ResidualVectorQuantizer`, `QuantizerOutput` (factorized L2-normalized RVQ with quantizer dropout, optional EMA, and dead-code revival). |
+| `src/tinycodec/decoder.py` | `DecoderStage`, `AudioDecoder` (bottleneck upsampler + RoPE Transformer stack + ConvNeXt upsampler, linear output head). |
+| `src/tinycodec/components/conv.py` | `ConvNeXtBlock`, `CodecConv1d`, `CodecConvTranspose1d`, `ChannelRMSNorm`, `weight_norm_convs`, `zero_conv_biases`. |
+| `src/tinycodec/components/transformer.py` | `RMSNorm`, `RotaryEmbedding`, `MultiHeadAttention`, `SwiGLUFeedForward`, `TransformerBlock`, `TransformerStack`. |
+| `src/tinycodec/mel.py` | `MelSpectrogram`, `mel_filterbank`, `hz_to_mel`/`mel_to_hz` (used by `L_mel`). |
+| `src/tinycodec/losses.py` | `MultiResolutionSTFTLoss`, `ReconstructionLoss` (`L_wav` + `L_STFT` + `L_mel`), `FeatureMatchingLoss`, `GeneratorAdversarialLoss` / `DiscriminatorAdversarialLoss` (hinge and LSGAN). |
+| `src/tinycodec/discriminator.py` | `PeriodDiscriminator`/`MultiPeriodDiscriminator` (periods 2,3,5,7,11), `ComplexSTFTDiscriminator`/`MultiResolutionDiscriminator`, `CombinedDiscriminator`. |
+| `src/tinycodec/audio.py` | Audio I/O, resampling, mel-stats load/compute, `scan_audio_files`. |
+| `src/tinycodec/csv_logger.py` | `CSVLogger` writing training/validation metrics to `logs/`. |
+| `src/tinycodec/utils.py` | `set_seed`, `seed_worker`, `count_parameters`. |
+| `src/tinycodec/data/dataset.py` | `CodecDataset`, `HFCodecDataset`, `waveform_from_row`. |
+| `src/tinycodec/data/collate.py` | `CodecBatch`, `CodecCollator`. |
+| `src/tinycodec/data/builders.py` | `build_datasets`, `build_loader`. |
+| `train.py` | Training entrypoint (`main` and CLI). Saves checkpoints to `checkpoints/` and logs to `logs/`. |
+| `infer.py` | Checkpoint -> encode/decode CLI with `wavL1`, `melL1`, `stft_sc`, `logmag`, `total`, and high-band spectral flatness. |
+| `export.py` | Standalone generator weight export CLI (`generator.pt` + `config.json`). |
 | `prepare_dataset.py` | CLI helper to pre-resample a saved HF dataset to 24 kHz mono WAVs. |
 
 Mel statistics for this corpus live in `data/mel_stats.json` (mean `-7.8165`,
@@ -59,119 +69,70 @@ std `3.8340`); regenerate with `compute_mel_stats` if the front end changes.
 - Hyper-parameters are nested dataclasses; `Config.to_dict()` serializes them
   (e.g. to `config.json`), and `Config.validate()` checks cross-section
   invariants:
-  - `model.mel_channels == audio.n_mels`
   - `model.sample_rate == audio.sample_rate`
-  - `product(model.decoder_factors) == audio.hop_length`
-  - `data.segment_frames <= model.max_seq_len`
-- Defaults: 80 mels, 24000 Hz, hop 256, 256-frame crops (~2.73 s), 4-stage
-  decoder (4x4x4x4 = 256) with channels `(256, 128, 64, 32, 16)`. The decoder is
-  fully deterministic — there is no noise input. Kernel widths are configurable
-  via `model.upsample_kernel_sizes` (default `(16, 16, 16, 16)`) and
-  `model.resblock_kernel_sizes` (default `(3, 3, 3)`).
-- Loss weights live in `train.*`: `stft_loss_weight=1.0`, `mel_loss_weight=1.0`,
-  `adversarial_loss_weight=1.0`, `feature_matching_loss_weight=2.0`.
-- Discriminators are configured in `model.*`: `discriminator_periods=(2,3,5,7,11)`
-  and `discriminator_stft_resolutions=((1024,256,1024),(2048,512,2048),(512,128,512))`.
-  The discriminator trains at `train.discriminator_learning_rate` (2e-4), is
-  unclipped by default (`train.discriminator_grad_clip=0.0`) and each step sees a
-  random `train.discriminator_window_frames` (64) crop, not the full segment.
-- Data sources (`data.*`): `dataset_dir` (saved `Dataset`/`DatasetDict`) plus
-  optional `val_dataset_dir` for a separate validation dataset; otherwise
-  `train_dir` / `val_dir` scan raw audio files. `hf_audio_column` /
-  `hf_path_column` select the audio columns.
+  - `model.downsample_total == model.upsample_total`
+  - `train.discriminator_window_frames <= data.segment_frames`
+  - `data.min_frames * model.hop_length >= max_discriminator_n_fft`
+- Defaults: 24000 Hz, hop 2000 (12.00 Hz token rate), 36-frame crops (3.00 s),
+  `Conv1d(1->24, k=7)` stem, 5-stage symmetric ConvNeXt encoder/decoder
+  `(24, 40, 64, 96, 128)` (`block_expansion=2`) with strides `(2, 4, 5, 5, 5)` /
+  `(5, 5, 5, 4, 2)` (`1000x`, 24 Hz), 3-layer RoPE + SwiGLU Transformers
+  (`d=128, heads=4, ffn=512`) in the encoder and the decoder, 2x temporal
+  bottleneck (`2000x`, 12 Hz), plus an 8-stage factorized L2-normalized RVQ
+  (`codebook_size=2048`, `codebook_dim=16`, `latent_dim=128`, ~1.06 kbps,
+  ~2.99M generator parameters total).
+- Outputs live outside `src/`: `train.out_dir="checkpoints/tinycodec_12hz"`,
+  `train.log_dir="logs/tinycodec_12hz"`, `train.resume="auto"`.
+- Loss weights live in `train.*`: `wav_loss_weight=0.2`, `stft_loss_weight=1.0`,
+  `mel_loss_weight=2.0`, `vq_loss_weight=1.0`, `adversarial_loss_weight=1.0`
+  (`adv_loss_type="hinge"` or `"lsgan"`), `feature_matching_loss_weight=2.0`.
 
 ## Key invariants / contracts
 
-- **Alignment:** `wav.numel() == mel.size(-1) * hop_length`. Mel frames are
-  computed with `center=True` (one extra frame) then trimmed so the decoder's
-  `T * hop_length` output aligns sample-for-sample with the target.
-- **Masking:** `mel_mask` is `(B, T)` bool, `True` = real frame. Padded
-  positions are zeroed in both mel and waveform; STFT loss maps the mel mask to
-  frame-level masks so padded tails never leak. Decoder zeros padded frames and
-  their generated samples.
-- **Standardization:** log-mel is standardized with dataset stats
-  (`data/mel_stats.json`); falls back to `audio.mel_mean/std`. Run
-  `compute_mel_stats` (in `audio.py`) for better normalization.
-- **Imports:** modules use relative imports (`from .config import ...`), so the
-  package must be imported as `vocoder`, not as top-level modules.
-- **Adversarial gradient path:** the discriminator crop (`discriminator_window`)
-  must slice `pred` *before* detaching, otherwise the adversarial and feature
-  matching terms produce no gradient for the generator. Only the discriminator
-  update sees `fake_segment.detach()`.
-- **Both hinge halves must be differentiable.** `D(real)` is evaluated with
-  gradient flow under the same autocast as `D(fake)`; computed under
-  `no_grad`, the `relu(1 - D(real))` term becomes a constant and the
-  discriminator is only ever trained to score fakes low (silent, since the
-  logged value still looks right).
-- **Feature matching uses one discriminator.** Real features are recomputed
-  from the discriminator after its optimizer step, so both sides of the L1 come
-  from the same weights.
-- **Sub-discriminator normalisation:** both hinge losses and the feature
-  matching loss *average* over the 8 sub-discriminators. HiFi-GAN sums them,
-  but it also weights mel reconstruction at 45; with every weight here O(1),
-  summing would make the adversarial term dominate reconstruction. Equivalent
-  to HiFi-GAN at `adversarial_loss_weight ≈ 8`.
+- **Alignment:** `wav.numel() == T * model.hop_length` (`2000` samples/token at 24 kHz).
+- **Masking:** `token_mask` is `(B, T)` bool, `True` = real frame. Padded
+  positions are zeroed across encoder stages, Transformer layers, RVQ latents/losses,
+  decoder stages/output, and reconstruction losses (`L_wav`, `L_STFT`, `L_mel`).
+- **RVQ precision:** `VectorQuantizer` disables `bfloat16` autocast
+  internally so L2 normalization, codebook distance lookup, and commitment/codebook
+  losses run in `float32`.
+- **TTS separation:** `encode()` and `decode()` operate strictly through discrete
+  RVQ codes without cross-bottleneck encoder-to-decoder skip connections.
+- **Adversarial gradient path:** `discriminator_window` slices `pred` *before*
+  detaching, and `D(real)` runs with gradient flow under the same autocast as
+  `D(fake)`.
 - **Checkpoints:** a `.pt` holds `generator`, `discriminator`,
   `generator_optimizer`, `discriminator_optimizer`, `generator_scheduler`,
-  `discriminator_scheduler`, `mel_stats` and `step`. `infer.py` reads
+  `discriminator_scheduler`, `code_hits`, `mel_stats`, and `step`. `infer.py` reads
   `generator` only.
 
 ## How to run / validate
 
 Smoke-test the package imports and a forward pass:
 
-```python
+```powershell
+$env:PYTHONPATH = "src"
+.venv\Scripts\python.exe -c @"
 import torch
-from vocoder import Config, build_model
+from tinycodec import Config, build_model
 cfg = Config()
-cfg.data.train_dir = "data/train"  # or configure a dataset
 m = build_model(cfg.model)
-mel = torch.randn(2, cfg.audio.n_mels, 64)
-out = m(mel)
-assert out.shape == (2, 1, 64 * cfg.audio.hop_length)
+wav = torch.randn(2, 1, 16 * cfg.model.hop_length)
+out = m(wav)
+assert out.wav.shape == wav.shape
+assert out.codes.shape == (2, cfg.model.n_codebooks, 16)
+"@
 ```
 
-Training (one discriminator update, then one generator update, per step):
+Training (one discriminator update, then one generator + RVQ update, per step):
 
-```python
-from train import main
-from vocoder.config import Config
-cfg = Config()
-# configure data.* ...
-main(cfg)
+```powershell
+.venv\Scripts\python.exe train.py --train-dir path\to\train --val-dir path\to\val
 ```
 
 Inference on a checkpoint (writes `<stem>_pred.wav` / `<stem>_ref.wav`):
 
 ```powershell
-uv run infer.py --checkpoint runs/vocoder/latest.pt --n 3
-uv run infer.py --checkpoint runs/vocoder/latest.pt --audio path\to\file.m4a
+.venv\Scripts\python.exe infer.py --checkpoint checkpoints/tinycodec_12hz/latest.pt --n 3
+.venv\Scripts\python.exe infer.py --checkpoint checkpoints/tinycodec_12hz/latest.pt --audio path\to\file.wav
 ```
-
-The report prints `melL1`, `stft_sc`, `logmag`, `total`, plus `flatness` and
-`refFlat` — energy-weighted spectral flatness above 4 kHz (1.0 = white noise,
-near 0 = pure tone, `nan` when the band is empty). A prediction that is *less*
-flat than its reference in the high band is the frame-rate buzz signature.
-
-No test suite exists. There are no lint/format tools installed. Validate changes
-by importing the package and running a forward pass; for training paths, run a
-short training loop on a tiny dataset.
-
-## Coding conventions
-
-- `from __future__ import annotations` at the top of every module.
-- Type hints throughout; dataclasses for config and batch objects.
-- Relative imports within the package.
-- Optional dependencies are imported lazily inside functions with `# type: ignore`
-  and a helpful `ImportError` message.
-- Device/dtype handling follows the existing patterns (model in fp32, bf16
-  autocast for compute).
-- Keep new modules consistent with the existing structure and `__all__` exports.
-- Do not add dependencies without asking; prefer stdlib/torch/numpy.
-
-## Notes for agents
-
-- `.venv/` and `__pycache__/` are present; do not commit them.
-- `runs/` (training output) is created at runtime under `train.out_dir`.
-- Audio backends are tried in order: soundfile -> torchaudio -> stdlib `wave`.
-  Plain PCM WAV works with no extra packages.
